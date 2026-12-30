@@ -98,6 +98,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if p == "/v1/workspaces/import" && r.Method == http.MethodPost {
+		s.importWorkspace(w, r)
+		return
+	}
 	parts := strings.Split(rest, "/")
 	id := parts[0]
 	if id == "" {
@@ -191,6 +195,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.mergeBranch(w, r, id)
+	case "export":
+		if r.Method != http.MethodPost {
+			writeMethodNotAllowed(w)
+			return
+		}
+		s.exportWorkspace(w, r, id)
 	default:
 		writeNotFound(w, "unknown endpoint")
 	}

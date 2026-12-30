@@ -76,6 +76,8 @@ Base URL defaults to `http://127.0.0.1:8790`. Errors are JSON
 | 14 | `POST /v1/workspaces/{id}/branches` | body `{"name","from"}` (`from` optional, defaults to `main`; branch name or commit hash); 200 `{name,head,generation,tree_hash}`; O(1) fork; 409 `branch_exists`, 400 `invalid_branch_name`, 404 `branch_not_found`/400 `invalid_commit` |
 | 15 | `DELETE /v1/workspaces/{id}/branches?name=&expected_head=` | `{"deleted":true,"name":...}`; 409 `branch_delete_forbidden` (main), 404 `branch_not_found`, 409 `branch_head_moved`; objects are retained |
 | 16 | `POST /v1/workspaces/{id}/merge` | body `{"src_branch","dst_branch","expected_dst_head"}` (`dst_branch` defaults to `main`); 200 `{"merged","head","generation","src_branch","dst_branch","fast_forward"?, "conflicts"?}`; 409 `merge_conflict` with `{"conflicts":[{"path","reason"}]}`; 409 `branch_head_moved`, 404 `branch_not_found` |
+| 17 | `POST /v1/workspaces/import` | body `{"id","source_dir","readonly_prefixes"?,"ignore"?}`; full local directory import into a new workspace (see below); 200 `ImportResult` (`workspace`, `files`, `dirs`, `symlinks`, `skipped`, `bytes`, `commits`); 409 `workspace_exists`, 400 `invalid_source_dir`/`invalid_workspace_id`/`invalid_path`, 413 `too_large` |
+| 18 | `POST /v1/workspaces/{id}/export` | body `{"branch"?,"target_dir","overwrite"?}` (`branch` defaults to `main`); 200 `ExportResult` (`branch`, `head`, `files`, `dirs`, `symlinks`, `bytes`, `target_dir`); 400 `bad_request`/`not_a_dir`, 404 `branch_not_found`/`workspace_not_found`, 409 `target_not_empty`/`already_exists` |
 
 The file/list/tree/read/file/state endpoints accept an optional `branch` query
 parameter, and `POST .../delete` and `POST .../move` accept an optional
@@ -368,6 +370,47 @@ curl -sS -X PUT "http://127.0.0.1:8790/v1/workspaces/demo/file?path=after.txt" -
   reloads everything. Cross-node real-time directory/workspace discovery and
   read-cache invalidation are future work.
 
+## 本地目录导入与导出（LayerFS 式 store 快照）
+
+导入把 `agentfsd` 主机上的一个完整本地目录扫描并写入一个新 workspace 的
+content-addressed store（类似 LayerFS 的本地目录快照），导出则把指定分支的
+某个提交快照物化回 `agentfsd` 主机上的本地目录。
+
+```sh
+BASE=http://127.0.0.1:8790
+# 全量导入本地目录（忽略 .git 和 node_modules）
+curl -sS -X POST "$BASE/v1/workspaces/import" -H 'Content-Type: application/json' \
+  -d '{"id":"repo","source_dir":"/home/me/project","ignore":[".git","node_modules"]}'
+# 把 agent/1 分支导出到本地目录（允许覆盖同名文件）
+curl -sS -X POST "$BASE/v1/workspaces/repo/export" -H 'Content-Type: application/json' \
+  -d '{"branch":"agent/1","target_dir":"/tmp/exported","overwrite":true}'
+```
+
+语义与边界：
+
+- `source_dir` / `target_dir` 是 `agentfsd` 进程所在主机的本地路径。远端存储
+  模式下，目录扫描、读取和落盘由 compute 节点 `agentfsd` 完成，对象通过
+  `remote.Backend` 写入 `agentfs-stored`；存储服务端本身不访问任何本地目录。
+- 导入先创建 workspace（已存在返回 409 `workspace_exists`），再只读扫描目录，
+  最后分批提交到 `main`。`ignore` 与 `readonly_prefixes` 使用相同的相对前缀
+  规范化（如 `"/.git"` -> `".git"`），命中前缀的目录整体跳过。
+- 空目录会保留；符号链接按虚拟链接保存（不跟随、允许悬空），指向目录的循环
+  链接不会被递归。FIFO、socket、设备等特殊文件不会打开，只记录在
+  `skipped`（始终为非 null 的数组，按路径排序）。
+- 导入按对象字节分批提交，每批默认上限 32 MiB；单文件上限 128 MiB，超过返回
+  413 `too_large`。大于 256 KiB 的文件使用 CDC + manifest v2，与普通写入共享
+  内容寻址去重（相同内容只存一份 blob/manifest 对象）。
+- 导出默认 `branch` 为 `main`；目标目录不存在时创建，已存在且非空时默认返回
+  409 `target_not_empty`，必须显式 `overwrite:true` 才覆盖同名文件/链接。
+  覆盖只替换分支中同路径的普通文件或链接，不会删除目标目录中无关的本地文件
+  （如 `keep-me.txt`），也绝不会对目录做递归删除；目标路径类型与分支冲突时
+  报错并保留已有内容。
+- 导出先在 workspace 读锁下抓取分支的不可变 `root`/`head` 快照，再在锁外遍历
+  树和读取对象并写盘，因此导出的是某个提交的完整一致树，不会出现撕裂状态。
+- 虚拟符号链接若使用以 `/` 开头的 workspace 绝对目标，导出时会改写成相对链接
+  （相对链接所在目录计算），确保解析后仍指向导出目录内部；普通相对链接按原
+  目标写出。文件 mode 与 mtime 尽力还原（Unix 上保留可执行位）。
+
 ## Implemented vs intentionally cut
 
 Implemented: workspace lifecycle, O(1) COW clone, files/dirs/symlinks,
@@ -377,9 +420,11 @@ three-way merge with conflict reporting and fast-forward/no-op paths, CDC
 chunked large files with manifest v2 and legacy v1/inline read compatibility,
 partial Range reads (core/HTTP/FUSE), storage `Backend`/`TxOps` abstraction,
 branch leases with fencing, remote storage backend (`pkg/storage/remote`,
-`cmd/agentfs-stored`) with stateless compute nodes, restart recovery from
-branch heads + commit chain + main metadata, Linux FUSE mount, daemon CLI,
-concurrency, crash-recovery and multi-process tests.
+`cmd/agentfs-stored`) with stateless compute nodes, full local directory import
+into content-addressed store snapshots and branch export back to local
+directories, restart recovery from branch heads + commit chain + main metadata,
+Linux FUSE mount, daemon CLI, concurrency, crash-recovery and multi-process
+tests.
 
 Intentionally not implemented tonight (per task scope):
 
