@@ -290,9 +290,14 @@ func (m *Manager) DeleteWorkspace(id string) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.ws[id]; !ok {
+	w, ok := m.ws[id]
+	if !ok {
 		return errf(404, "workspace_not_found", "workspace not found: %s", id)
 	}
+	// Serialize with in-flight commits for this workspace so a delete cannot
+	// remove the branch row between a commit's object writes and its CAS.
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if err := m.store.DeleteWorkspace(id); err != nil {
 		return err
 	}
