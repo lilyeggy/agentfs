@@ -88,25 +88,37 @@ func (m *Manager) importLocalDir(id, sourceDir string, opts ImportOptions, batch
 		return ImportResult{}, errf(400, "invalid_source_dir", "invalid source_dir %q: %v", sourceDir, err)
 	}
 	absSource = filepath.Clean(absSource)
+	resolved, err := filepath.EvalSymlinks(absSource)
+	if err != nil {
+		return ImportResult{}, errf(400, "invalid_source_dir", "invalid source_dir %q: %v", sourceDir, err)
+	}
+	absSource = filepath.Clean(resolved)
 	fi, err := os.Stat(absSource)
 	if err != nil || !fi.IsDir() {
 		return ImportResult{}, errf(400, "invalid_source_dir", "source_dir is not an existing directory: %s", sourceDir)
+	}
+	if !ValidWorkspaceID(id) {
+		return ImportResult{}, errf(400, "invalid_workspace_id", "invalid workspace id: %s", id)
+	}
+	if _, err := NormalizeReadonly(opts.ReadonlyPrefixes); err != nil {
+		return ImportResult{}, err
 	}
 	normIgnore, err := NormalizeReadonly(opts.Ignore)
 	if err != nil {
 		return ImportResult{}, err
 	}
-
-	if _, err := m.CreateWorkspace(id, opts.ReadonlyPrefixes); err != nil {
-		return ImportResult{}, err
-	}
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return ImportResult{}, err
+	// Fast precheck so an existing id fails before scanning a large directory.
+	// Concurrent cross-process creation is still caught atomically by
+	// CreateWorkspace after the scan succeeds.
+	if _, err := m.lookupWorkspace(id); err == nil {
+		return ImportResult{}, errf(409, "workspace_exists", "workspace already exists: %s", id)
 	}
 
 	// Phase 1: pure metadata scan. Never open special files; never follow
 	// symlinks (WalkDir uses Lstat and only recurses into real directories).
+	// Any failure here returns before CreateWorkspace so no workspace or store
+	// objects are left behind and the same id can be retried after fixing the
+	// source directory.
 	var (
 		items   []importItem
 		skipped = []string{}
@@ -195,6 +207,17 @@ func (m *Manager) importLocalDir(id, sourceDir string, opts ImportOptions, batch
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].rel < items[j].rel })
 	sort.Strings(skipped)
+
+	// The scan succeeded; only now create the workspace. CreateWorkspace
+	// validates readonly prefixes again (idempotent) and atomically rejects a
+	// concurrent request that grabbed the same id.
+	if _, err := m.CreateWorkspace(id, opts.ReadonlyPrefixes); err != nil {
+		return ImportResult{}, err
+	}
+	w, err := m.lookupWorkspace(id)
+	if err != nil {
+		return ImportResult{}, err
+	}
 
 	// Phase 2: build the COW tree in memory and commit it in batches. root
 	// accumulates the complete tree across batches; each flush snapshots root

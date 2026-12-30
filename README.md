@@ -398,8 +398,15 @@ curl -sS -X POST "$BASE/v1/workspaces/repo/export" -H 'Content-Type: application
   链接不会被递归。FIFO、socket、设备等特殊文件不会打开，只记录在
   `skipped`（始终为非 null 的数组，按路径排序）。
 - 导入按对象字节分批提交，每批默认上限 32 MiB；单文件上限 128 MiB，超过返回
-  413 `too_large`。大于 256 KiB 的文件使用 CDC + manifest v2，与普通写入共享
-  内容寻址去重（相同内容只存一份 blob/manifest 对象）。
+  413 `too_large`。大于 256 KiB 的文件使用 CDC + manifest v2。去重基于内容哈希
+  （`PutObjectIfAbsent`）在**同一对象命名空间（ns）**内生效：同一 workspace 内
+  重复写入以及各分支共享相同块不会重复存储；不同新 workspace 默认各自使用独立
+  namespace（各自保存一份该命名空间下的对象记录），跨 workspace 的 O(1) 零拷贝
+  共享请使用 `CloneWorkspace` 或分支。
+- 失败原子性：导入前的参数校验与目录扫描阶段若失败（如超限文件、路径非法、
+  源目录不可读），不会创建 workspace，修正后可用同一 id 重试；扫描成功后才创建
+  workspace 并进入写入阶段。若进入写入阶段后本地文件发生变动导致读取失败，已
+  提交的批次会保留在 `main` 上（预期的部分导入语义）。
 - 导出默认 `branch` 为 `main`；目标目录不存在时创建，已存在且非空时默认返回
   409 `target_not_empty`，必须显式 `overwrite:true` 才覆盖同名文件/链接。
   覆盖只替换分支中同路径的普通文件或链接，不会删除目标目录中无关的本地文件

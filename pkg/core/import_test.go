@@ -410,25 +410,20 @@ func TestImportLocalDirBatchingAndFileLimit(t *testing.T) {
 		t.Fatalf("emptydir stat = %+v err=%v", st, err)
 	}
 
-	// fileLimit failure: the workspace is created first, then the scan rejects
-	// the oversized file before any file object is committed.
+	// fileLimit failure during the scan phase must not create a workspace or
+	// leave any objects behind.
 	srcLimit := t.TempDir()
 	importTestWriteFile(t, filepath.Join(srcLimit, "small.txt"), []byte("ok"), 0o644, time.Unix(1700000600, 0))
 	importTestWriteFile(t, filepath.Join(srcLimit, "big.bin"), bytes.Repeat([]byte("x"), 4096), 0o644, time.Unix(1700000600, 0))
-	if _, err := m2.CreateWorkspace("baseline", nil); err != nil {
-		t.Fatal(err)
-	}
 	db := openTestSQL(t, dbPath)
-	baselineObjs := branchTestCount(t, db, `SELECT COUNT(*) FROM objects WHERE ns = ?`, "baseline")
 
 	_, err = m2.importLocalDir("limit", srcLimit, ImportOptions{}, 64<<10, 1024)
 	wantErr(t, err, 413, "too_large")
-	limitObjs := branchTestCount(t, db, `SELECT COUNT(*) FROM objects WHERE ns = ?`, "limit")
-	if limitObjs != baselineObjs {
-		t.Fatalf("limit workspace objects = %d want baseline empty count %d", limitObjs, baselineObjs)
+	if limitObjs := branchTestCount(t, db, `SELECT COUNT(*) FROM objects WHERE ns = ?`, "limit"); limitObjs != 0 {
+		t.Fatalf("limit workspace objects = %d want 0", limitObjs)
 	}
-	_, _, err = m2.Read("limit", "small.txt")
-	wantErr(t, err, 404, "not_found")
+	_, err = m2.GetWorkspace("limit")
+	wantErr(t, err, 404, "workspace_not_found")
 	// Previously committed batches remain intact after the failed import.
 	got, _, err := m2.Read("batch", "f00.bin")
 	if err != nil || !bytes.Equal(got, files["f00.bin"]) {
@@ -912,5 +907,104 @@ func TestImportExportConcurrency(t *testing.T) {
 	gotLast, _, err := m.Read("snap", fmt.Sprintf("payloads/p%d.txt", rounds))
 	if err != nil || !bytes.Equal(gotLast, deterministicData(int64(900+rounds), 2048)) {
 		t.Fatalf("final payload missing/wrong: err=%v", err)
+	}
+}
+
+func TestImportLocalDirSymlinkRoot(t *testing.T) {
+	if !importTestCanSymlink(t) {
+		t.Skip("host does not permit creating symlinks")
+	}
+	m, _ := openTestManager(t)
+	realDir := t.TempDir()
+	rootData := []byte("root-file-content")
+	nestedData := []byte("nested-file-content")
+	importTestWriteFile(t, filepath.Join(realDir, "root.txt"), rootData, 0o644, time.Unix(1700001100, 0))
+	importTestWriteFile(t, filepath.Join(realDir, "sub", "nested.txt"), nestedData, 0o644, time.Unix(1700001100, 0))
+
+	linkDir := filepath.Join(t.TempDir(), "real-link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink not permitted: %v", err)
+	}
+	res, err := m.ImportLocalDir("ws-link-root", linkDir, ImportOptions{})
+	if err != nil {
+		t.Fatalf("ImportLocalDir via symlink root: %v", err)
+	}
+	if res.Files != 2 || res.Commits != 1 {
+		t.Fatalf("symlink-root result = %+v", res)
+	}
+	got, _, err := m.Read("ws-link-root", "root.txt")
+	if err != nil || !bytes.Equal(got, rootData) {
+		t.Fatalf("Read root.txt = %q err=%v", got, err)
+	}
+	got, _, err = m.Read("ws-link-root", "sub/nested.txt")
+	if err != nil || !bytes.Equal(got, nestedData) {
+		t.Fatalf("Read sub/nested.txt = %q err=%v", got, err)
+	}
+
+	dangling := filepath.Join(t.TempDir(), "dangling-link")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "missing-target"), dangling); err != nil {
+		t.Logf("dangling symlink creation failed, skipping dangling case: %v", err)
+		return
+	}
+	_, err = m.ImportLocalDir("ws-dangling-root", dangling, ImportOptions{})
+	wantErr(t, err, 400, "invalid_source_dir")
+	_, err = m.GetWorkspace("ws-dangling-root")
+	wantErr(t, err, 404, "workspace_not_found")
+}
+
+func TestImportLocalDirScanFailureLeavesNoWorkspace(t *testing.T) {
+	m, dbPath := openTestManager(t)
+	src := t.TempDir()
+	bigPath := filepath.Join(src, "huge.sparse")
+	f, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatalf("create sparse file: %v", err)
+	}
+	if err := f.Truncate((128 << 20) + (1 << 20)); err != nil {
+		_ = f.Close()
+		t.Fatalf("truncate sparse file: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close sparse file: %v", err)
+	}
+
+	// Existing workspace id with an oversized source: the in-memory precheck
+	// reports workspace_exists before scanning.
+	if _, err := m.CreateWorkspace("ws-existing-big", nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.ImportLocalDir("ws-existing-big", src, ImportOptions{})
+	wantErr(t, err, 409, "workspace_exists")
+
+	// Public API uses the default 128 MiB file limit; scan failure must not
+	// create a workspace or any objects.
+	_, err = m.ImportLocalDir("ws-scan-fail", src, ImportOptions{})
+	wantErr(t, err, 413, "too_large")
+	_, err = m.GetWorkspace("ws-scan-fail")
+	var ce *Error
+	if !errors.As(err, &ce) || ce.Status != 404 {
+		t.Fatalf("GetWorkspace after scan failure = %v, want *Error status 404", err)
+	}
+	db := openTestSQL(t, dbPath)
+	if n := branchTestCount(t, db, `SELECT COUNT(*) FROM objects WHERE ns = ?`, "ws-scan-fail"); n != 0 {
+		t.Fatalf("objects left after scan failure = %d want 0", n)
+	}
+
+	// Fix the source directory and retry with the same id.
+	if err := os.Remove(bigPath); err != nil {
+		t.Fatalf("remove sparse file: %v", err)
+	}
+	small := []byte("retry-after-fixing-source")
+	importTestWriteFile(t, filepath.Join(src, "small.txt"), small, 0o644, time.Unix(1700001200, 0))
+	res, err := m.ImportLocalDir("ws-scan-fail", src, ImportOptions{})
+	if err != nil {
+		t.Fatalf("retry ImportLocalDir: %v", err)
+	}
+	if res.Files != 1 || res.Commits != 1 {
+		t.Fatalf("retry result = %+v", res)
+	}
+	got, _, err := m.Read("ws-scan-fail", "small.txt")
+	if err != nil || !bytes.Equal(got, small) {
+		t.Fatalf("Read retried small.txt = %q err=%v", got, err)
 	}
 }
