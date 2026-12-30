@@ -192,6 +192,36 @@ func checkFileConditions(exists bool, curETag, ifMatch, ifNoneMatch string) erro
 	return nil
 }
 
+// CheckWriteAccess reports whether rel (after virtual symlink resolution) is
+// writable under the workspace's readonly_prefixes. FUSE uses it on Open to
+// return EROFS before creating a writable handle.
+func (m *Manager) CheckWriteAccess(id, rel string) error {
+	w, err := m.lookupWorkspace(id)
+	if err != nil {
+		return err
+	}
+	p, err := NormPath(rel)
+	if err != nil {
+		return err
+	}
+	if p == "" {
+		return errInvalidPath("path is required")
+	}
+	if hitsReadonly(w.readonly, p) {
+		return errReadonly("path is under a read-only prefix: %s", p)
+	}
+	w.mu.RLock()
+	canonical, _, err := resolvePath(w.root, p, true)
+	w.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	if canonical != "" && hitsReadonly(w.readonly, canonical) {
+		return errReadonly("path is under a read-only prefix: %s", canonical)
+	}
+	return nil
+}
+
 // Read returns the current content and metadata of a file. It resolves the
 // path against the live in-memory root under a read lock, never a stale
 // snapshot from SQLite.
@@ -778,6 +808,56 @@ func (m *Manager) Readlink(id, rel string) (string, error) {
 		return "", errf(400, "not_symlink", "path is not a symlink: %s", p)
 	}
 	return e.LinkTarget, nil
+}
+
+// ContainedLinkTarget returns the target of the symlink at rel rewritten as a
+// path relative to the symlink's parent directory that resolves to the
+// workspace-contained target. FUSE uses this instead of the verbatim target so
+// the kernel cannot follow an absolute or ".." target outside the workspace
+// subtree of the mount.
+func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
+	w, err := m.lookupWorkspace(id)
+	if err != nil {
+		return "", err
+	}
+	p, err := NormPath(rel)
+	if err != nil {
+		return "", err
+	}
+	if p == "" {
+		return "", errInvalidPath("path is required")
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	linkPath, e, err := resolvePath(w.root, p, false)
+	if err != nil {
+		return "", err
+	}
+	if e == nil {
+		return "", errNotFound("path not found: %s", p)
+	}
+	if e.Type != TypeSymlink {
+		return "", errf(400, "not_symlink", "path is not a symlink: %s", p)
+	}
+	targetPath, _, err := resolvePath(w.root, linkPath, true)
+	if err != nil {
+		return "", err
+	}
+	from := splitPath(parentOf(linkPath))
+	to := splitPath(targetPath)
+	common := 0
+	for common < len(from) && common < len(to) && from[common] == to[common] {
+		common++
+	}
+	out := make([]string, 0, len(from)-common+len(to)-common)
+	for i := common; i < len(from); i++ {
+		out = append(out, "..")
+	}
+	out = append(out, to[common:]...)
+	if len(out) == 0 {
+		return ".", nil
+	}
+	return strings.Join(out, "/"), nil
 }
 
 // SetAttr applies chmod/truncate/utimes in a single COW commit. Unspecified
