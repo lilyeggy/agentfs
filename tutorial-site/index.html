@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AgentFS 交互式教程</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">AF</div>
+        <div>
+          <div class="brand-title">AgentFS 拆解课</div>
+          <div class="brand-sub">边看源码 · 边做实验</div>
+        </div>
+      </div>
+      <div class="progress-box" id="progress-box"></div>
+      <nav id="nav" class="nav" aria-label="章节导航"></nav>
+      <div class="sidebar-foot">纯静态 · 离线可用<br>进度只保存在本机浏览器</div>
+    </aside>
+    <main class="main">
+      <div id="app"></div>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+  <script src="map.js"></script>
+  <script src="ch0.js"></script>
+  <script src="ch1.js"></script>
+  <script src="lab01.js"></script>
+  <script>window.TUTORIAL.boot();</script>
+</body>
+</html>
