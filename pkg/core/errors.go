@@ -2,6 +2,12 @@ package core
 
 import "fmt"
 
+// Conflict identifies one path that could not be merged automatically.
+type Conflict struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
 // Error is the typed error returned by the core layer. HTTP maps Status and
 // Code directly; FUSE maps Code to errno values.
 type Error struct {
@@ -9,6 +15,7 @@ type Error struct {
 	Code        string
 	Message     string
 	CurrentETag string
+	Conflicts   []Conflict `json:"-"`
 }
 
 func (e *Error) Error() string { return e.Message }

@@ -12,6 +12,34 @@ var workspaceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 // ValidWorkspaceID reports whether id matches [a-zA-Z0-9._-]+.
 func ValidWorkspaceID(id string) bool { return workspaceIDRe.MatchString(id) }
 
+// ValidBranchName reports whether name is a valid branch name: 1..128 bytes
+// from [a-zA-Z0-9._/-], not starting or ending with "/", and containing
+// neither ".." nor "//". Names such as "agent/1" are allowed.
+func ValidBranchName(name string) bool {
+	if len(name) < 1 || len(name) > 128 {
+		return false
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") {
+		return false
+	}
+	if strings.Contains(name, "..") || strings.Contains(name, "//") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func errInvalidBranchName(name string) error {
+	return errf(400, "invalid_branch_name", "invalid branch name: %q", name)
+}
+
 // NormPath normalises a workspace-relative slash path. "" and "." are the
 // root (returned as ""). Leading slashes are treated as relative to the
 // workspace root. NUL bytes and paths that escape the root via ".." are

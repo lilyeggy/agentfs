@@ -64,9 +64,21 @@ Base URL defaults to `http://127.0.0.1:8790`. Errors are JSON
 | 7 | `PUT /v1/workspaces/{id}/file?path=` | raw body (limit 64 MB), `If-Match`/`If-None-Match`/`X-Mode`; 200 `{"path","bytes","etag","generation"}` + `ETag` header |
 | 8 | `GET /v1/workspaces/{id}/list?path=` | direct children `{"entries":[{path,name,type,size,mode,mtime}]}` sorted by path |
 | 9 | `GET /v1/workspaces/{id}/tree?path=` | recursive descendants sorted by path |
-| 10 | `POST /v1/workspaces/{id}/delete` | body `{"path","recursive"}`; `{"deleted":true}`; 409 `dir_not_empty`, 403 `readonly_prefix` |
-| 11 | `POST /v1/workspaces/{id}/move` | body `{"from","to","overwrite"}`; single atomic commit; 409 `already_exists`, 403 `readonly_prefix` |
+| 10 | `POST /v1/workspaces/{id}/delete` | body `{"path","recursive","branch"?}` (or `?branch=`); `{"deleted":true}`; 409 `dir_not_empty`, 403 `readonly_prefix` |
+| 11 | `POST /v1/workspaces/{id}/move` | body `{"from","to","overwrite","branch"?}` (or `?branch=`); single atomic commit; 409 `already_exists`, 403 `readonly_prefix` |
 | 12 | `GET/PUT/PATCH /v1/workspaces/{id}/state` | fixed `.agent/state.json`, bypasses `readonly_prefixes`; GET missing returns `{}` with no ETag; PUT/PATCH return canonical Go JSON; 409 `state_conflict`; PATCH is RFC 7396 merge patch; 8 MB body limit |
+| 13 | `GET /v1/workspaces/{id}/branches` | 200 `{"branches":[{name,head,generation,tree_hash},...]}` sorted by name |
+| 14 | `POST /v1/workspaces/{id}/branches` | body `{"name","from"}` (`from` optional, defaults to `main`; branch name or commit hash); 200 `{name,head,generation,tree_hash}`; O(1) fork; 409 `branch_exists`, 400 `invalid_branch_name`, 404 `branch_not_found`/400 `invalid_commit` |
+| 15 | `DELETE /v1/workspaces/{id}/branches?name=&expected_head=` | `{"deleted":true,"name":...}`; 409 `branch_delete_forbidden` (main), 404 `branch_not_found`, 409 `branch_head_moved`; objects are retained |
+| 16 | `POST /v1/workspaces/{id}/merge` | body `{"src_branch","dst_branch","expected_dst_head"}` (`dst_branch` defaults to `main`); 200 `{"merged","head","generation","src_branch","dst_branch","fast_forward"?, "conflicts"?}`; 409 `merge_conflict` with `{"conflicts":[{"path","reason"}]}`; 409 `branch_head_moved`, 404 `branch_not_found` |
+
+The file/list/tree/read/file/state endpoints accept an optional `branch` query
+parameter, and `POST .../delete` and `POST .../move` accept an optional
+`branch` either as a query parameter or as a `"branch"` field in the JSON body.
+If both are non-empty they must match; otherwise the request fails with 400
+`bad_request`. Omitting `branch` (or passing an empty value) keeps the v0
+behavior on `main`; naming a branch that does not exist returns 404
+`branch_not_found` and never falls back to or writes `main`.
 
 Details:
 
@@ -100,7 +112,53 @@ Details:
   changed, so editing one deep file writes O(path depth) tree objects instead
   of rewriting every directory in the workspace.
 - Every successful mutation is one SQLite transaction (objects + trees +
-  commit + workspace meta + branch CAS) and increments `generation` by one.
+  commit + workspace meta + branch CAS) and increments that branch's
+  `generation` by one. Only commits to `main` update the `__workspace__`
+  metadata object (`head`, `tree_hash`, `generation`, `parent_commit`);
+  `WorkspaceInfo.Generation` always reports the `main` branch generation, and
+  writes to other branches never overwrite `wsMeta`.
+- Branch names are 1..128 bytes from `[a-zA-Z0-9._/-]`, cannot start or end
+  with `/`, and cannot contain `..` or `//` (for example `agent/1` is valid).
+  Branch names are passed in query parameters or JSON bodies, never in URL
+  paths; invalid names return 400 `invalid_branch_name`.
+- `POST .../branches` (core `ForkBranch`) only inserts one branch row with a
+  create-only CAS; it writes zero blobs, trees, manifests or commits and points
+  the new branch directly at the source head commit. All branches of a
+  workspace share the same immutable object store and are protected by the
+  workspace lock. A snapshot is just a branch reference that is never written
+  to (for example `cp-001`); restoring is an O(1) fork from that branch name or
+  from its head commit hash.
+- Branch file/state operations use the same implementation as `main`
+  (`Branch` view handles); readonly prefixes, ETags, If-Match/If-None-Match and
+  per-branch `.agent/state.json` apply identically. Deleting a branch requires
+  a head CAS (`expected_head`), forbids deleting `main`, invalidates live
+  handles (`branch_not_found`) and leaves all objects in place.
+- Merging is a minimal three-way merge inside one workspace (no
+  cross-workspace merge). The merge base is found over the commit DAG
+  following both `parent` and `merge_parent`; a merge commit records
+  `parent = old destination head` and `merge_parent = source head`. An
+  unchanged destination fast-forwards the branch ref without a new commit, and
+  re-merging already-contained history is a no-op (`merged:false`).
+- Conflicts are computed over the complete merged tree before any write: a
+  conflicting merge returns 409 `merge_conflict` with a sorted, deduplicated
+  `conflicts` array (`path`, `reason` in `modify_delete`, `add_add`,
+  `type_conflict`, `content_conflict`, `mode_conflict`) and writes no objects,
+  trees, commits or metadata, leaving the target head unchanged (no partial
+  tree is published). Renames are not tracked at inode level: they are a
+  delete of the old path plus an add of the new path.
+- Text files are line-merged only when all three versions (base, destination,
+  source) are files of at most 1 MiB, valid UTF-8 and contain no NUL byte.
+  Edits are computed with an LCS diff (bounded to 2,000,000 DP cells; larger
+  cases become `content_conflict`); identical edits deduplicate, non-overlapping
+  edits stitch together, and overlapping edits or differing insertions at the
+  same line conflict. Binary/invalid-UTF-8/large files and differing mode
+  changes also conflict instead of guessing. On success new blobs/manifests
+  and only changed tree nodes are written in the same transaction as the merge
+  commit and branch CAS.
+- Concurrent merges into one destination should pass `expected_dst_head` and
+  retry on 409 `branch_head_moved` after refreshing the destination head;
+  without the precondition a later merge can still race on the branch CAS and
+  fail with `branch_head_moved`.
 
 ## FUSE behavior (Linux)
 
@@ -151,14 +209,43 @@ powershell -File scripts/run-demo.ps1   # Windows demo (needs go on PATH)
 Ports: `smoke.sh` uses `AGENTFS_SMOKE_PORT` (default 18791); `run-demo.sh` and
 `run-demo.ps1` use `PORT` (default 8790).
 
+## Storage backend interface and branch leases
+
+- `pkg/storage` exposes `storage.Backend` (`RunTx`, `GetObject`, `GetBranch`,
+  `ListBranches`, `ListWorkspaceMetas`, `DeleteWorkspace`, `Close`) and
+  `storage.TxOps` (object/branch operations plus `GetLease`/`PutLease`). The
+  core `Manager` depends only on `Backend`; `NewManager(store, opts...)` accepts
+  `WithOwnerID`, `WithLeaseTTL`, `WithLeaseBlocking` and `WithClock`.
+- Branch leases live in the separate `branch_leases` table (not `branches`),
+  keyed by `(ns, name)` with `owner`, monotonic `epoch` and millisecond
+  `expires_at`. Rows are never deleted; release sets `owner=""` and
+  `expires_at=0` while keeping `epoch` so epochs are never reused.
+- Writes lazily acquire/renew the branch lease before mutating (no background
+  goroutine; default TTL 2s). Taking over with a new epoch reloads the branch
+  head/root/generation from storage first. Commit, fast-forward merge and branch
+  delete call `CheckLease` inside the write transaction before any object write
+  or CAS, so stale/expired writers roll back with no partial state.
+- `409 lease_held`: another owner holds an unexpired lease for the branch
+  (immediate with `WithLeaseBlocking(false)`; default blocking waits boundedly
+  up to 10s). `409 lease_fenced`: the writer's owner/epoch/expiry no longer
+  matches the current lease row inside the transaction.
+- Scope: no HTTP lease endpoints yet, no cross-node real-time read-cache
+  invalidation, and the 2s default TTL assumes roughly synchronized node local
+  clocks. Transactions use SQLite `_txlock=immediate` so multiple Store
+  instances sharing one database file serialize writes without busy-snapshot
+  errors.
+
 ## Implemented vs intentionally cut
 
 Implemented: workspace lifecycle, O(1) COW clone, files/dirs/symlinks,
 readonly prefixes, state document with ETag CAS and RFC 7396 merge patch,
-CDC chunked large files with manifest v2 and legacy v1/inline read
-compatibility, partial Range reads (core/HTTP/FUSE), restart recovery from
-branch head + commit chain + meta, Linux FUSE mount, daemon CLI, concurrency
-and crash-recovery tests.
+same-workspace multi-branch fork/delete with O(1) snapshots and restores,
+three-way merge with conflict reporting and fast-forward/no-op paths, CDC
+chunked large files with manifest v2 and legacy v1/inline read compatibility,
+partial Range reads (core/HTTP/FUSE), storage `Backend`/`TxOps` abstraction,
+branch leases with fencing, restart recovery from branch heads +
+commit chain + main metadata, Linux FUSE mount, daemon CLI, concurrency and
+crash-recovery tests.
 
 Intentionally not implemented tonight (per task scope):
 
@@ -167,8 +254,10 @@ Intentionally not implemented tonight (per task scope):
 - **Cross-namespace transactions**: every transaction is scoped to one
   workspace ID (object namespace); clones share immutable source objects via a
   read fallback to the source object namespace.
-- **HTTP Snapshot/Restore**: only clone is provided; there are no snapshot or
-  restore endpoints.
+- **Cross-workspace merge, cherry-pick/rebase and inode-level rename
+  tracking**: branches and merges exist only inside one workspace; FUSE
+  continues to expose `main` only. Snapshot/restore is modeled as read-only
+  branch refs plus `ForkBranch`, not separate endpoints.
 - **Hard links, xattrs, locks, file owners**: not part of the v0 contract;
   attributes report uid/gid 0 and xattrs are disabled in FUSE.
 - **FUSE writeback/read caching**: deliberately disabled (`FOPEN_DIRECT_IO`,

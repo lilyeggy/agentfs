@@ -13,11 +13,11 @@ type stateDoc struct {
 	parsed map[string]any
 }
 
-// readStateLocked reads .agent/state.json under the workspace lock. A missing
-// state document is not an error: exists=false, etag="", parsed={}. A state
-// file that is not a JSON object yields state_corrupt (matching state.go).
-func (w *Workspace) readStateLocked() (stateDoc, error) {
-	_, e, err := resolvePath(w.root, StatePath, true)
+// readStateLocked reads .agent/state.json from root. A missing state document
+// is not an error: exists=false, etag="", parsed={}. A state file that is not
+// a JSON object yields state_corrupt.
+func (w *Workspace) readStateLocked(root *Tree) (stateDoc, error) {
+	_, e, err := resolvePath(root, StatePath, true)
 	if err != nil {
 		return stateDoc{}, err
 	}
@@ -45,16 +45,19 @@ func (w *Workspace) readStateLocked() (stateDoc, error) {
 	}, nil
 }
 
-// GetState returns the raw state JSON and its ETag. A missing state document
-// returns "{}" with an empty ETag, matching workspace.Store.GetState.
-func (m *Manager) GetState(id string) ([]byte, string, error) {
-	w, err := m.lookupWorkspace(id)
+// GetState returns the raw state JSON and its ETag for branch b. A missing
+// state document returns "{}" with an empty ETag.
+func (b *Branch) GetState() ([]byte, string, error) {
+	w := b.w
+	w.mu.RLock()
+	bs, err := w.branchLocked(b.name)
 	if err != nil {
+		w.mu.RUnlock()
 		return nil, "", err
 	}
-	w.mu.RLock()
-	defer w.mu.RUnlock()
-	doc, err := w.readStateLocked()
+	root := bs.root
+	w.mu.RUnlock()
+	doc, err := w.readStateLocked(root)
 	if err != nil {
 		return nil, "", err
 	}
@@ -65,6 +68,14 @@ func (m *Manager) GetState(id string) ([]byte, string, error) {
 		return []byte("{}"), doc.etag, nil
 	}
 	return doc.raw, doc.etag, nil
+}
+
+func (m *Manager) GetState(id string) ([]byte, string, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return nil, "", err
+	}
+	return br.GetState()
 }
 
 func checkStateConditions(exists bool, curETag, ifMatch, ifNoneMatch string) error {
@@ -118,10 +129,10 @@ func mergePatch(target, patch map[string]any) map[string]any {
 	return out
 }
 
-// writeStateLocked writes canonical state bytes to .agent/state.json while
-// bypassing readonly_prefixes. Caller holds w.mu for writing.
-func (w *Workspace) writeStateLocked(data []byte) ([]byte, string, error) {
-	canonical, existing, err := resolvePath(w.root, StatePath, true)
+// writeStateLocked writes canonical state bytes to .agent/state.json on bs
+// while bypassing readonly_prefixes. Caller holds w.mu for writing.
+func (w *Workspace) writeStateLocked(bs *branchState, ticket leaseTicket, data []byte) ([]byte, string, error) {
+	canonical, existing, err := resolvePath(bs.root, StatePath, true)
 	if err != nil {
 		return nil, "", err
 	}
@@ -147,25 +158,22 @@ func (w *Workspace) writeStateLocked(data []byte) ([]byte, string, error) {
 		ManifestHash: info.ManifestHash,
 		ContentHash:  info.ContentHash,
 	}
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, true, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, true, func(parent *Tree) (*Tree, error) {
 		return parent.withEntry(baseOf(canonical), e), nil
 	})
 	if err != nil {
 		return nil, "", err
 	}
-	if err := w.commitLocked(newRoot, pending); err != nil {
+	if err := w.commitBranchLocked(bs, ticket, newRoot, pending, ""); err != nil {
 		return nil, "", err
 	}
 	return data, info.ContentHash, nil
 }
 
-// PutState replaces the whole state document with canonical JSON after
-// checking If-Match / If-None-Match under the workspace lock.
-func (m *Manager) PutState(id string, obj map[string]any, ifMatch, ifNoneMatch string) ([]byte, string, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return nil, "", err
-	}
+// PutState replaces the whole state document on branch b with canonical JSON
+// after checking If-Match / If-None-Match under the workspace lock.
+func (b *Branch) PutState(obj map[string]any, ifMatch, ifNoneMatch string) ([]byte, string, error) {
+	w := b.w
 	if obj == nil {
 		obj = map[string]any{}
 	}
@@ -173,31 +181,42 @@ func (m *Manager) PutState(id string, obj map[string]any, ifMatch, ifNoneMatch s
 	if err != nil {
 		return nil, "", errBadRequest("state is not JSON serializable: %v", err)
 	}
-	w.mu.Lock()
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return nil, "", err
+	}
 	defer w.mu.Unlock()
-	doc, err := w.readStateLocked()
+	doc, err := w.readStateLocked(bs.root)
 	if err != nil {
 		return nil, "", err
 	}
 	if err := checkStateConditions(doc.exists, doc.etag, ifMatch, ifNoneMatch); err != nil {
 		return nil, "", err
 	}
-	return w.writeStateLocked(data)
+	return w.writeStateLocked(bs, ticket, data)
 }
 
-// PatchState applies an RFC 7396 merge patch atomically (read-merge-write under
-// the workspace lock) with If-Match / If-None-Match checks.
-func (m *Manager) PatchState(id string, patch map[string]any, ifMatch, ifNoneMatch string) ([]byte, string, error) {
-	w, err := m.lookupWorkspace(id)
+func (m *Manager) PutState(id string, obj map[string]any, ifMatch, ifNoneMatch string) ([]byte, string, error) {
+	br, err := m.Branch(id, "")
 	if err != nil {
 		return nil, "", err
 	}
+	return br.PutState(obj, ifMatch, ifNoneMatch)
+}
+
+// PatchState applies an RFC 7396 merge patch atomically on branch b
+// (read-merge-write under the workspace lock) with If-Match / If-None-Match.
+func (b *Branch) PatchState(patch map[string]any, ifMatch, ifNoneMatch string) ([]byte, string, error) {
+	w := b.w
 	if patch == nil {
 		patch = map[string]any{}
 	}
-	w.mu.Lock()
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return nil, "", err
+	}
 	defer w.mu.Unlock()
-	doc, err := w.readStateLocked()
+	doc, err := w.readStateLocked(bs.root)
 	if err != nil {
 		return nil, "", err
 	}
@@ -209,5 +228,13 @@ func (m *Manager) PatchState(id string, patch map[string]any, ifMatch, ifNoneMat
 	if err != nil {
 		return nil, "", errBadRequest("state is not JSON serializable: %v", err)
 	}
-	return w.writeStateLocked(data)
+	return w.writeStateLocked(bs, ticket, data)
+}
+
+func (m *Manager) PatchState(id string, patch map[string]any, ifMatch, ifNoneMatch string) ([]byte, string, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return nil, "", err
+	}
+	return br.PatchState(patch, ifMatch, ifNoneMatch)
 }

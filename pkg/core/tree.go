@@ -25,7 +25,7 @@ type Entry struct {
 	Mtime        int64  // unix seconds
 	Size         int64
 	BlobHash     string   // small file: sha256(content)
-	Chunks       []string // legacy only: sha256 of each fixed-size chunk; never written by encode
+	Chunks       []string // legacy only: sha256 of each fixed-size chunk; preserved only when no blob/manifest hash is set
 	ManifestHash string   // large file: hash of the manifest object (kind meta)
 	ContentHash  string   // sha256 of the whole content (ETag)
 	LinkTarget   string
@@ -86,7 +86,7 @@ type treeEntryJSON struct {
 	Mtime        int64    `json:"mtime"`
 	Size         int64    `json:"size"`
 	BlobHash     string   `json:"blob_hash,omitempty"`
-	Chunks       []string `json:"chunks,omitempty"` // legacy decode only; encode never sets this
+	Chunks       []string `json:"chunks,omitempty"` // legacy inline chunks; encode preserves them only without blob/manifest hash
 	ManifestHash string   `json:"manifest_hash,omitempty"`
 	ContentHash  string   `json:"content_hash,omitempty"`
 	LinkTarget   string   `json:"link_target,omitempty"`
@@ -106,8 +106,6 @@ func (t *Tree) encode() ([]byte, string) {
 		tj := treeJSON{Entries: make([]treeEntryJSON, 0, len(names))}
 		for _, name := range names {
 			e := t.entries[name]
-			// Chunks is intentionally not copied here: new tree JSON never
-			// embeds chunk hash lists (they live in the manifest object).
 			row := treeEntryJSON{
 				Name:         name,
 				Type:         e.Type,
@@ -118,6 +116,14 @@ func (t *Tree) encode() ([]byte, string) {
 				ManifestHash: e.ManifestHash,
 				ContentHash:  e.ContentHash,
 				LinkTarget:   e.LinkTarget,
+			}
+			// Legacy unmigrated inline-chunks entries (no blob/manifest
+			// reference) must keep their chunks array in the tree JSON so a
+			// re-encoded directory does not orphan their only data reference.
+			// New single-blob entries and manifest-backed large files never
+			// embed chunks in the tree.
+			if len(e.Chunks) > 0 && e.BlobHash == "" && e.ManifestHash == "" {
+				row.Chunks = e.Chunks
 			}
 			if e.Type == TypeDir {
 				if e.Dir == nil {

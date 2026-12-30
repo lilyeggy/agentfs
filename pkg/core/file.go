@@ -514,8 +514,8 @@ func checkFileConditions(exists bool, curETag, ifMatch, ifNoneMatch string) erro
 }
 
 // CheckWriteAccess reports whether rel (after virtual symlink resolution) is
-// writable under the workspace's readonly_prefixes. FUSE uses it on Open to
-// return EROFS before creating a writable handle.
+// writable under the workspace's readonly_prefixes on the main branch. FUSE
+// uses it on Open to return EROFS before creating a writable handle.
 func (m *Manager) CheckWriteAccess(id, rel string) error {
 	w, err := m.lookupWorkspace(id)
 	if err != nil {
@@ -532,8 +532,14 @@ func (m *Manager) CheckWriteAccess(id, rel string) error {
 		return errReadonly("path is under a read-only prefix: %s", p)
 	}
 	w.mu.RLock()
-	canonical, _, err := resolvePath(w.root, p, true)
+	bs, err := w.branchLocked(BranchMain)
+	if err != nil {
+		w.mu.RUnlock()
+		return err
+	}
+	root := bs.root
 	w.mu.RUnlock()
+	canonical, _, err := resolvePath(root, p, true)
 	if err != nil {
 		return err
 	}
@@ -543,72 +549,68 @@ func (m *Manager) CheckWriteAccess(id, rel string) error {
 	return nil
 }
 
-// lookupFileEntry resolves rel to a regular file under the workspace read
-// lock and returns a snapshot copy of its Entry plus its FileMeta.
-func (m *Manager) lookupFileEntry(id, rel string) (*Workspace, *Entry, FileMeta, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return nil, nil, FileMeta{}, err
-	}
+// lookupFileEntry resolves rel to a regular file on branch b under the
+// workspace read lock and returns a snapshot copy of its Entry plus FileMeta.
+func (b *Branch) lookupFileEntry(rel string) (*Entry, FileMeta, error) {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
-		return nil, nil, FileMeta{}, err
+		return nil, FileMeta{}, err
 	}
 	w.mu.RLock()
-	canonical, e, err := resolvePath(w.root, p, true)
+	bs, err := w.branchLocked(b.name)
 	if err != nil {
 		w.mu.RUnlock()
-		return nil, nil, FileMeta{}, err
+		return nil, FileMeta{}, err
+	}
+	root := bs.root
+	w.mu.RUnlock()
+	canonical, e, err := resolvePath(root, p, true)
+	if err != nil {
+		return nil, FileMeta{}, err
 	}
 	if canonical == "" {
-		w.mu.RUnlock()
-		return nil, nil, FileMeta{}, errIsDir("path is a directory")
+		return nil, FileMeta{}, errIsDir("path is a directory")
 	}
 	if e == nil {
-		w.mu.RUnlock()
-		return nil, nil, FileMeta{}, errNotFound("file not found: %s", canonical)
+		return nil, FileMeta{}, errNotFound("file not found: %s", canonical)
 	}
 	if e.Type == TypeDir {
-		w.mu.RUnlock()
-		return nil, nil, FileMeta{}, errIsDir("path is a directory: %s", canonical)
+		return nil, FileMeta{}, errIsDir("path is a directory: %s", canonical)
 	}
 	if e.Type != TypeFile {
-		w.mu.RUnlock()
-		return nil, nil, FileMeta{}, errInvalidPath("not a regular file: %s", canonical)
+		return nil, FileMeta{}, errInvalidPath("not a regular file: %s", canonical)
 	}
 	entryCopy := *e
-	w.mu.RUnlock()
 	meta := FileMeta{
 		ETag:  entryCopy.ContentHash,
 		Mode:  modeString(entryCopy.Mode),
 		Mtime: entryCopy.Mtime,
 		Size:  entryCopy.Size,
 	}
-	return w, &entryCopy, meta, nil
+	return &entryCopy, meta, nil
 }
 
-// Read returns the current content and metadata of a file. It resolves the
-// path against the live in-memory root under a read lock, never a stale
-// snapshot from SQLite.
-func (m *Manager) Read(id, rel string) ([]byte, FileMeta, error) {
-	w, entryCopy, meta, err := m.lookupFileEntry(id, rel)
+// Read returns the current content and metadata of a file on branch b. It
+// resolves the path against the live in-memory branch root under a read lock.
+func (b *Branch) Read(rel string) ([]byte, FileMeta, error) {
+	entryCopy, meta, err := b.lookupFileEntry(rel)
 	if err != nil {
 		return nil, FileMeta{}, err
 	}
-	data, err := w.readEntryContent(entryCopy)
+	data, err := b.w.readEntryContent(entryCopy)
 	if err != nil {
 		return nil, FileMeta{}, err
 	}
 	return data, meta, nil
 }
 
-// ReadRange returns the file bytes in [offset, min(offset+length, size)) and
-// metadata whose Size is always the full file size. A length <= 0 or
-// offset >= size yields an empty slice; negative offset/length is a 400 error.
-// For chunked files only the intersecting chunk blobs are fetched and each is
-// verified against its manifest (no whole-file reassembly or re-hash).
-func (m *Manager) ReadRange(id, rel string, offset, length int64) ([]byte, FileMeta, error) {
-	w, e, meta, err := m.lookupFileEntry(id, rel)
+// ReadRange returns the file bytes in [offset, min(offset+length, size)) on
+// branch b. A length <= 0 or offset >= size yields an empty slice; negative
+// offset/length is a 400 error.
+func (b *Branch) ReadRange(rel string, offset, length int64) ([]byte, FileMeta, error) {
+	w := b.w
+	e, meta, err := b.lookupFileEntry(rel)
 	if err != nil {
 		return nil, FileMeta{}, err
 	}
@@ -665,15 +667,12 @@ func (m *Manager) ReadRange(id, rel string, offset, length int64) ([]byte, FileM
 	}
 }
 
-// Write atomically replaces (or creates) a file. It preserves the existing
-// file's mode when opts.Mode is nil, auto-creates missing parent directories
-// with mode 0755, checks If-Match/If-None-Match under the workspace lock, and
-// commits blobs + tree + commit + branch in one transaction (generation +1).
-func (m *Manager) Write(id, rel string, data []byte, opts WriteOptions) (PutResult, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return PutResult{}, err
-	}
+// Write atomically replaces (or creates) a file on branch b. It preserves the
+// existing file's mode when opts.Mode is nil, auto-creates missing parent
+// directories with mode 0755, checks If-Match/If-None-Match under the
+// workspace lock, and commits blobs + tree + commit + branch in one transaction.
+func (b *Branch) Write(rel string, data []byte, opts WriteOptions) (PutResult, error) {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return PutResult{}, err
@@ -681,14 +680,17 @@ func (m *Manager) Write(id, rel string, data []byte, opts WriteOptions) (PutResu
 	if p == "" {
 		return PutResult{}, errInvalidPath("path is required")
 	}
+
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return PutResult{}, err
+	}
+	defer w.mu.Unlock()
 	if hitsReadonly(w.readonly, p) {
 		return PutResult{}, errReadonly("path is under a read-only prefix: %s", p)
 	}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	canonical, existing, err := resolvePath(w.root, p, true)
+	canonical, existing, err := resolvePath(bs.root, p, true)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -732,30 +734,27 @@ func (m *Manager) Write(id, rel string, data []byte, opts WriteOptions) (PutResu
 		ManifestHash: info.ManifestHash,
 		ContentHash:  info.ContentHash,
 	}
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, true, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, true, func(parent *Tree) (*Tree, error) {
 		return parent.withEntry(baseOf(canonical), e), nil
 	})
 	if err != nil {
 		return PutResult{}, err
 	}
-	if err := w.commitLocked(newRoot, pending); err != nil {
+	if err := w.commitBranchLocked(bs, ticket, newRoot, pending, ""); err != nil {
 		return PutResult{}, err
 	}
 	return PutResult{
 		Path:       canonical,
 		Bytes:      len(data),
 		ETag:       info.ContentHash,
-		Generation: w.generation,
+		Generation: bs.generation,
 	}, nil
 }
 
-// Append atomically appends data to the current content of rel (creating the
-// file if missing), committing the new content as one generation.
-func (m *Manager) Append(id, rel string, data []byte, mode *uint32) (PutResult, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return PutResult{}, err
-	}
+// Append atomically appends data to the current content of rel on branch b
+// (creating the file if missing), committing the new content as one generation.
+func (b *Branch) Append(rel string, data []byte, mode *uint32) (PutResult, error) {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return PutResult{}, err
@@ -763,14 +762,17 @@ func (m *Manager) Append(id, rel string, data []byte, mode *uint32) (PutResult, 
 	if p == "" {
 		return PutResult{}, errInvalidPath("path is required")
 	}
+
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return PutResult{}, err
+	}
+	defer w.mu.Unlock()
 	if hitsReadonly(w.readonly, p) {
 		return PutResult{}, errReadonly("path is under a read-only prefix: %s", p)
 	}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	canonical, existing, err := resolvePath(w.root, p, true)
+	canonical, existing, err := resolvePath(bs.root, p, true)
 	if err != nil {
 		return PutResult{}, err
 	}
@@ -814,36 +816,39 @@ func (m *Manager) Append(id, rel string, data []byte, mode *uint32) (PutResult, 
 		ManifestHash: info.ManifestHash,
 		ContentHash:  info.ContentHash,
 	}
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, true, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, true, func(parent *Tree) (*Tree, error) {
 		return parent.withEntry(baseOf(canonical), e), nil
 	})
 	if err != nil {
 		return PutResult{}, err
 	}
-	if err := w.commitLocked(newRoot, pending); err != nil {
+	if err := w.commitBranchLocked(bs, ticket, newRoot, pending, ""); err != nil {
 		return PutResult{}, err
 	}
 	return PutResult{
 		Path:       canonical,
 		Bytes:      len(data),
 		ETag:       info.ContentHash,
-		Generation: w.generation,
+		Generation: bs.generation,
 	}, nil
 }
 
-// Stat returns metadata for a path. follow controls whether a final symlink is
-// followed. The workspace root is reported as a directory.
-func (m *Manager) Stat(id, rel string, follow bool) (EntryInfo, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return EntryInfo{}, err
-	}
+// Stat returns metadata for a path on branch b. follow controls whether a
+// final symlink is followed. The branch root is reported as a directory.
+func (b *Branch) Stat(rel string, follow bool) (EntryInfo, error) {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return EntryInfo{}, err
 	}
 	w.mu.RLock()
-	defer w.mu.RUnlock()
+	bs, err := w.branchLocked(b.name)
+	if err != nil {
+		w.mu.RUnlock()
+		return EntryInfo{}, err
+	}
+	root := bs.root
+	w.mu.RUnlock()
 	if p == "" {
 		return EntryInfo{
 			Path:     "",
@@ -855,7 +860,7 @@ func (m *Manager) Stat(id, rel string, follow bool) (EntryInfo, error) {
 			ModeBits: 0o755,
 		}, nil
 	}
-	canonical, e, err := resolvePath(w.root, p, follow)
+	canonical, e, err := resolvePath(root, p, follow)
 	if err != nil {
 		return EntryInfo{}, err
 	}
@@ -876,19 +881,22 @@ func (m *Manager) Stat(id, rel string, follow bool) (EntryInfo, error) {
 	return makeEntryInfo(canonical, e), nil
 }
 
-func (m *Manager) list(id, rel string, recursive bool) ([]EntryInfo, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return nil, err
-	}
+func (b *Branch) list(rel string, recursive bool) ([]EntryInfo, error) {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return nil, err
 	}
 	w.mu.RLock()
-	defer w.mu.RUnlock()
+	bs, err := w.branchLocked(b.name)
+	if err != nil {
+		w.mu.RUnlock()
+		return nil, err
+	}
+	root := bs.root
+	w.mu.RUnlock()
 
-	canonical, e, err := resolvePath(w.root, p, true)
+	canonical, e, err := resolvePath(root, p, true)
 	if err != nil {
 		return nil, err
 	}
@@ -897,7 +905,7 @@ func (m *Manager) list(id, rel string, recursive bool) ([]EntryInfo, error) {
 		prefix string
 	)
 	if canonical == "" {
-		dir = w.root
+		dir = root
 		prefix = ""
 	} else {
 		if e == nil {
@@ -935,23 +943,21 @@ func (m *Manager) list(id, rel string, recursive bool) ([]EntryInfo, error) {
 	return out, nil
 }
 
-// List returns the direct children of rel sorted by path.
-func (m *Manager) List(id, rel string) ([]EntryInfo, error) {
-	return m.list(id, rel, false)
+// List returns the direct children of rel on branch b sorted by path.
+func (b *Branch) List(rel string) ([]EntryInfo, error) {
+	return b.list(rel, false)
 }
 
-// Tree returns all descendants of rel (excluding rel itself) sorted by path.
-func (m *Manager) Tree(id, rel string) ([]EntryInfo, error) {
-	return m.list(id, rel, true)
+// Tree returns all descendants of rel (excluding rel itself) on branch b
+// sorted by path.
+func (b *Branch) Tree(rel string) ([]EntryInfo, error) {
+	return b.list(rel, true)
 }
 
-// Delete removes a file, symlink or directory. Non-empty directories require
-// recursive=true. Deleting the root is rejected with invalid_path.
-func (m *Manager) Delete(id, rel string, recursive bool) error {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return err
-	}
+// Delete removes a file, symlink or directory on branch b. Non-empty
+// directories require recursive=true. Deleting the root is rejected.
+func (b *Branch) Delete(rel string, recursive bool) error {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return err
@@ -959,12 +965,15 @@ func (m *Manager) Delete(id, rel string, recursive bool) error {
 	if p == "" {
 		return errInvalidPath("refusing to delete workspace root")
 	}
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
 	if hitsReadonly(w.readonly, p) {
 		return errReadonly("path is under a read-only prefix: %s", p)
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	canonical, e, err := resolvePath(w.root, p, false)
+	canonical, e, err := resolvePath(bs.root, p, false)
 	if err != nil {
 		return err
 	}
@@ -981,23 +990,19 @@ func (m *Manager) Delete(id, rel string, recursive bool) error {
 		return errf(409, "dir_not_empty", "directory not empty: %s", canonical)
 	}
 	now := time.Now().Unix()
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
 		return parent.withoutEntry(baseOf(canonical)), nil
 	})
 	if err != nil {
 		return err
 	}
-	return w.commitLocked(newRoot, nil)
+	return w.commitBranchLocked(bs, ticket, newRoot, nil, "")
 }
 
-// Move atomically renames from to to (single COW commit, generation +1).
-// Missing destination parents are created with mode 0755. The moved entry
-// keeps its mode and mtime. overwrite controls replacing an existing target.
-func (m *Manager) Move(id, from, to string, overwrite bool) error {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return err
-	}
+// Move atomically renames from to to on branch b (single COW commit,
+// generation +1). Missing destination parents are created with mode 0755.
+func (b *Branch) Move(from, to string, overwrite bool) error {
+	w := b.w
 	fp, err := NormPath(from)
 	if err != nil {
 		return err
@@ -1009,17 +1014,20 @@ func (m *Manager) Move(id, from, to string, overwrite bool) error {
 	if fp == "" || tp == "" {
 		return errInvalidPath("from and to must not be the workspace root")
 	}
-	if hitsReadonly(w.readonly, fp) || hitsReadonly(w.readonly, tp) {
-		return errReadonly("path is under a read-only prefix")
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	fcanon, fe, err := resolvePath(w.root, fp, false)
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
 	if err != nil {
 		return err
 	}
-	tcanon, te, err := resolvePath(w.root, tp, false)
+	defer w.mu.Unlock()
+	if hitsReadonly(w.readonly, fp) || hitsReadonly(w.readonly, tp) {
+		return errReadonly("path is under a read-only prefix")
+	}
+
+	fcanon, fe, err := resolvePath(bs.root, fp, false)
+	if err != nil {
+		return err
+	}
+	tcanon, te, err := resolvePath(bs.root, tp, false)
 	if err != nil {
 		return err
 	}
@@ -1044,7 +1052,7 @@ func (m *Manager) Move(id, from, to string, overwrite bool) error {
 	now := time.Now().Unix()
 
 	// 1. Remove the source entry.
-	r1, err := mutateParent(w.root, splitPath(parentOf(fcanon)), now, false, func(parent *Tree) (*Tree, error) {
+	r1, err := mutateParent(bs.root, splitPath(parentOf(fcanon)), now, false, func(parent *Tree) (*Tree, error) {
 		return parent.withoutEntry(baseOf(fcanon)), nil
 	})
 	if err != nil {
@@ -1069,15 +1077,12 @@ func (m *Manager) Move(id, from, to string, overwrite bool) error {
 	if err != nil {
 		return err
 	}
-	return w.commitLocked(r3, nil)
+	return w.commitBranchLocked(bs, ticket, r3, nil, "")
 }
 
-// Mkdir creates a directory whose parent must already exist.
-func (m *Manager) Mkdir(id, rel string, mode uint32) error {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return err
-	}
+// Mkdir creates a directory whose parent must already exist on branch b.
+func (b *Branch) Mkdir(rel string, mode uint32) error {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return err
@@ -1085,12 +1090,15 @@ func (m *Manager) Mkdir(id, rel string, mode uint32) error {
 	if p == "" {
 		return errInvalidPath("path is required")
 	}
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
 	if hitsReadonly(w.readonly, p) {
 		return errReadonly("path is under a read-only prefix: %s", p)
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	canonical, e, err := resolvePath(w.root, p, false)
+	canonical, e, err := resolvePath(bs.root, p, false)
 	if err != nil {
 		return err
 	}
@@ -1111,25 +1119,21 @@ func (m *Manager) Mkdir(id, rel string, mode uint32) error {
 		Mtime: now,
 		Dir:   newTree(),
 	}
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
 		return parent.withEntry(baseOf(canonical), ent), nil
 	})
 	if err != nil {
 		return err
 	}
-	return w.commitLocked(newRoot, nil)
+	return w.commitBranchLocked(bs, ticket, newRoot, nil, "")
 }
 
-// Symlink creates a virtual symlink at linkRel pointing at target. The target
-// is stored verbatim and is always resolved inside the workspace virtual tree.
-func (m *Manager) Symlink(id, target, linkRel string) error {
+// Symlink creates a virtual symlink on branch b at linkRel pointing at target.
+func (b *Branch) Symlink(target, linkRel string) error {
 	if target == "" || strings.ContainsRune(target, 0) {
 		return errInvalidPath("invalid symlink target")
 	}
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return err
-	}
+	w := b.w
 	p, err := NormPath(linkRel)
 	if err != nil {
 		return err
@@ -1137,12 +1141,15 @@ func (m *Manager) Symlink(id, target, linkRel string) error {
 	if p == "" {
 		return errInvalidPath("path is required")
 	}
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return err
+	}
+	defer w.mu.Unlock()
 	if hitsReadonly(w.readonly, p) {
 		return errReadonly("path is under a read-only prefix: %s", p)
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	canonical, e, err := resolvePath(w.root, p, false)
+	canonical, e, err := resolvePath(bs.root, p, false)
 	if err != nil {
 		return err
 	}
@@ -1164,21 +1171,18 @@ func (m *Manager) Symlink(id, target, linkRel string) error {
 		Size:       int64(len(target)),
 		LinkTarget: target,
 	}
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
 		return parent.withEntry(baseOf(canonical), ent), nil
 	})
 	if err != nil {
 		return err
 	}
-	return w.commitLocked(newRoot, nil)
+	return w.commitBranchLocked(bs, ticket, newRoot, nil, "")
 }
 
-// Readlink returns the stored target of a symlink without following it.
-func (m *Manager) Readlink(id, rel string) (string, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return "", err
-	}
+// Readlink returns the stored target of a symlink on branch b.
+func (b *Branch) Readlink(rel string) (string, error) {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return "", err
@@ -1187,8 +1191,14 @@ func (m *Manager) Readlink(id, rel string) (string, error) {
 		return "", errInvalidPath("path is required")
 	}
 	w.mu.RLock()
-	defer w.mu.RUnlock()
-	_, e, err := resolvePath(w.root, p, false)
+	bs, err := w.branchLocked(b.name)
+	if err != nil {
+		w.mu.RUnlock()
+		return "", err
+	}
+	root := bs.root
+	w.mu.RUnlock()
+	_, e, err := resolvePath(root, p, false)
 	if err != nil {
 		return "", err
 	}
@@ -1201,11 +1211,8 @@ func (m *Manager) Readlink(id, rel string) (string, error) {
 	return e.LinkTarget, nil
 }
 
-// ContainedLinkTarget returns the target of the symlink at rel rewritten as a
-// path relative to the symlink's parent directory that resolves to the
-// workspace-contained target. FUSE uses this instead of the verbatim target so
-// the kernel cannot follow an absolute or ".." target outside the workspace
-// subtree of the mount.
+// ContainedLinkTarget returns the target of the symlink at rel on the main
+// branch rewritten as a workspace-contained relative path. FUSE uses this.
 func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
 	w, err := m.lookupWorkspace(id)
 	if err != nil {
@@ -1219,8 +1226,14 @@ func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
 		return "", errInvalidPath("path is required")
 	}
 	w.mu.RLock()
-	defer w.mu.RUnlock()
-	linkPath, e, err := resolvePath(w.root, p, false)
+	bs, err := w.branchLocked(BranchMain)
+	if err != nil {
+		w.mu.RUnlock()
+		return "", err
+	}
+	root := bs.root
+	w.mu.RUnlock()
+	linkPath, e, err := resolvePath(root, p, false)
 	if err != nil {
 		return "", err
 	}
@@ -1230,7 +1243,7 @@ func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
 	if e.Type != TypeSymlink {
 		return "", errf(400, "not_symlink", "path is not a symlink: %s", p)
 	}
-	targetPath, _, err := resolvePath(w.root, linkPath, true)
+	targetPath, _, err := resolvePath(root, linkPath, true)
 	if err != nil {
 		return "", err
 	}
@@ -1251,13 +1264,9 @@ func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
 	return strings.Join(out, "/"), nil
 }
 
-// SetAttr applies chmod/truncate/utimes in a single COW commit. Unspecified
-// fields are preserved.
-func (m *Manager) SetAttr(id, rel string, opts SetAttrOptions) error {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return err
-	}
+// SetAttr applies chmod/truncate/utimes on branch b in a single COW commit.
+func (b *Branch) SetAttr(rel string, opts SetAttrOptions) error {
+	w := b.w
 	p, err := NormPath(rel)
 	if err != nil {
 		return err
@@ -1265,15 +1274,18 @@ func (m *Manager) SetAttr(id, rel string, opts SetAttrOptions) error {
 	if p == "" {
 		return errInvalidPath("cannot change attributes of workspace root")
 	}
-	if hitsReadonly(w.readonly, p) {
-		return errReadonly("path is under a read-only prefix: %s", p)
-	}
 	if opts.Size != nil && *opts.Size < 0 {
 		return errBadRequest("negative size")
 	}
-	w.mu.Lock()
+	bs, ticket, err := w.m.lockBranchForWrite(w, b.name)
+	if err != nil {
+		return err
+	}
 	defer w.mu.Unlock()
-	canonical, e, err := resolvePath(w.root, p, true)
+	if hitsReadonly(w.readonly, p) {
+		return errReadonly("path is under a read-only prefix: %s", p)
+	}
+	canonical, e, err := resolvePath(bs.root, p, true)
 	if err != nil {
 		return err
 	}
@@ -1333,16 +1345,131 @@ func (m *Manager) SetAttr(id, rel string, opts SetAttrOptions) error {
 	if !changed {
 		return nil
 	}
-	newRoot, err := mutateParent(w.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
+	newRoot, err := mutateParent(bs.root, splitPath(parentOf(canonical)), now, false, func(parent *Tree) (*Tree, error) {
 		return parent.withEntry(baseOf(canonical), &ne), nil
 	})
 	if err != nil {
 		return err
 	}
-	return w.commitLocked(newRoot, pending)
+	return w.commitBranchLocked(bs, ticket, newRoot, pending, "")
 }
 
-// Truncate is a convenience wrapper around SetAttr(size).
+// Truncate is a convenience wrapper around SetAttr(size) on branch b.
+func (b *Branch) Truncate(rel string, size int64) error {
+	return b.SetAttr(rel, SetAttrOptions{Size: &size})
+}
+
+// The Manager methods below preserve the v0 API and operate on the main
+// branch by delegating to the shared Branch implementation.
+
+func (m *Manager) Read(id, rel string) ([]byte, FileMeta, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return nil, FileMeta{}, err
+	}
+	return br.Read(rel)
+}
+
+func (m *Manager) ReadRange(id, rel string, offset, length int64) ([]byte, FileMeta, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return nil, FileMeta{}, err
+	}
+	return br.ReadRange(rel, offset, length)
+}
+
+func (m *Manager) Write(id, rel string, data []byte, opts WriteOptions) (PutResult, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return PutResult{}, err
+	}
+	return br.Write(rel, data, opts)
+}
+
+func (m *Manager) Append(id, rel string, data []byte, mode *uint32) (PutResult, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return PutResult{}, err
+	}
+	return br.Append(rel, data, mode)
+}
+
+func (m *Manager) Stat(id, rel string, follow bool) (EntryInfo, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return EntryInfo{}, err
+	}
+	return br.Stat(rel, follow)
+}
+
+func (m *Manager) List(id, rel string) ([]EntryInfo, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return nil, err
+	}
+	return br.List(rel)
+}
+
+func (m *Manager) Tree(id, rel string) ([]EntryInfo, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return nil, err
+	}
+	return br.Tree(rel)
+}
+
+func (m *Manager) Delete(id, rel string, recursive bool) error {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return err
+	}
+	return br.Delete(rel, recursive)
+}
+
+func (m *Manager) Move(id, from, to string, overwrite bool) error {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return err
+	}
+	return br.Move(from, to, overwrite)
+}
+
+func (m *Manager) Mkdir(id, rel string, mode uint32) error {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return err
+	}
+	return br.Mkdir(rel, mode)
+}
+
+func (m *Manager) Symlink(id, target, linkRel string) error {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return err
+	}
+	return br.Symlink(target, linkRel)
+}
+
+func (m *Manager) Readlink(id, rel string) (string, error) {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return "", err
+	}
+	return br.Readlink(rel)
+}
+
+func (m *Manager) SetAttr(id, rel string, opts SetAttrOptions) error {
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return err
+	}
+	return br.SetAttr(rel, opts)
+}
+
 func (m *Manager) Truncate(id, rel string, size int64) error {
-	return m.SetAttr(id, rel, SetAttrOptions{Size: &size})
+	br, err := m.Branch(id, "")
+	if err != nil {
+		return err
+	}
+	return br.Truncate(rel, size)
 }

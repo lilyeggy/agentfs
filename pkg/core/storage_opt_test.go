@@ -643,6 +643,275 @@ func TestLegacyFormatsReadAndRangeAfterReopen(t *testing.T) {
 	}
 }
 
+// TestLegacyInlineChunksSurviveDirectoryReencode is a regression test for old
+// inline-chunks entries (only Entry.Chunks set, no BlobHash/ManifestHash): when
+// a sibling in the same directory changes (or the inline file's mode changes),
+// re-encoding the directory must keep the legacy chunks array so the file is
+// still readable after a restart.
+func TestLegacyInlineChunksSurviveDirectoryReencode(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, m *Manager)
+		verify func(t *testing.T, m *Manager)
+	}{
+		{
+			name: "sibling-write",
+			mutate: func(t *testing.T, m *Manager) {
+				t.Helper()
+				if _, err := m.Write("legacy", "dir/sibling.txt", []byte("updated sibling"), WriteOptions{}); err != nil {
+					t.Fatalf("Write sibling: %v", err)
+				}
+			},
+			verify: func(t *testing.T, m *Manager) {
+				t.Helper()
+				got, _, err := m.Read("legacy", "dir/sibling.txt")
+				if err != nil || string(got) != "updated sibling" {
+					t.Fatalf("sibling after restart = %q err=%v", got, err)
+				}
+			},
+		},
+		{
+			name: "setattr-mode",
+			mutate: func(t *testing.T, m *Manager) {
+				t.Helper()
+				mode := uint32(0o600)
+				if err := m.SetAttr("legacy", "dir/inline.bin", SetAttrOptions{Mode: &mode}); err != nil {
+					t.Fatalf("SetAttr mode: %v", err)
+				}
+			},
+			verify: func(t *testing.T, m *Manager) {
+				t.Helper()
+				_, meta, err := m.Read("legacy", "dir/inline.bin")
+				if err != nil || meta.Mode != "0600" {
+					t.Fatalf("inline meta after restart = %+v err=%v", meta, err)
+				}
+			},
+		},
+	}
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, dbPath := openTestManager(t)
+			if _, err := m.CreateWorkspace("legacy", nil); err != nil {
+				t.Fatal(err)
+			}
+			data := deterministicData(int64(200+idx), ChunkSize+12345)
+			inlineChunks := make([]string, 0, 2)
+			for off := 0; off < len(data); off += ChunkSize {
+				end := off + ChunkSize
+				if end > len(data) {
+					end = len(data)
+				}
+				inlineChunks = append(inlineChunks, sha256Hex(data[off:end]))
+			}
+			if len(inlineChunks) != 2 {
+				t.Fatalf("expected 2 legacy chunks, got %d", len(inlineChunks))
+			}
+			sibling := []byte("old sibling")
+			siblingHash := sha256Hex(sibling)
+
+			dirTJ := treeJSON{Entries: []treeEntryJSON{
+				{
+					Name:        "inline.bin",
+					Type:        TypeFile,
+					Mode:        0o644,
+					Mtime:       100,
+					Size:        int64(len(data)),
+					Chunks:      inlineChunks,
+					ContentHash: sha256Hex(data),
+				},
+				{
+					Name:        "sibling.txt",
+					Type:        TypeFile,
+					Mode:        0o644,
+					Mtime:       100,
+					Size:        int64(len(sibling)),
+					BlobHash:    siblingHash,
+					ContentHash: siblingHash,
+				},
+			}}
+			dirRaw, err := json.Marshal(dirTJ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dirHash := hashDomain("tree", dirRaw)
+			rootTJ := treeJSON{Entries: []treeEntryJSON{
+				{
+					Name:     "dir",
+					Type:     TypeDir,
+					Mode:     0o755,
+					Mtime:    100,
+					TreeHash: dirHash,
+				},
+			}}
+			rootRaw, err := json.Marshal(rootTJ)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rootHash := hashDomain("tree", rootRaw)
+
+			oldHead, ok, err := m.Store().GetBranch("legacy", BranchMain)
+			if err != nil || !ok {
+				t.Fatalf("get branch ok=%v err=%v", ok, err)
+			}
+			metaObj, ok, err := m.Store().GetObject("legacy", storage.MetaHash)
+			if err != nil || !ok {
+				t.Fatalf("get meta ok=%v err=%v", ok, err)
+			}
+			var wsMetaDoc wsMeta
+			if err := json.Unmarshal(metaObj.Data, &wsMetaDoc); err != nil {
+				t.Fatal(err)
+			}
+			newGen := wsMetaDoc.Generation + 1
+			commitRaw, _ := json.Marshal(commitObj{Parent: oldHead, Tree: rootHash, Generation: newGen})
+			commitHash := hashDomain("commit", commitRaw)
+			wsMetaDoc.Generation = newGen
+			wsMetaDoc.TreeHash = rootHash
+			wsMetaDoc.Head = commitHash
+			wsMetaDoc.ParentCommit = oldHead
+			metaRaw, _ := json.Marshal(wsMetaDoc)
+
+			err = m.Store().WithTx("legacy", func(tx *storage.Tx) error {
+				for i, h := range inlineChunks {
+					off := i * ChunkSize
+					end := off + ChunkSize
+					if end > len(data) {
+						end = len(data)
+					}
+					if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: h, Kind: storage.KindBlob, Data: data[off:end]}); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: siblingHash, Kind: storage.KindBlob, Data: sibling}); err != nil {
+					return err
+				}
+				if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: dirHash, Kind: storage.KindTree, Data: dirRaw}); err != nil {
+					return err
+				}
+				if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: rootHash, Kind: storage.KindTree, Data: rootRaw}); err != nil {
+					return err
+				}
+				if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitRaw}); err != nil {
+					return err
+				}
+				if err := tx.PutObject(storage.Object{Hash: storage.MetaHash, Kind: storage.KindMeta, Data: metaRaw}); err != nil {
+					return err
+				}
+				swapped, err := tx.CASBranch(BranchMain, oldHead, commitHash)
+				if err != nil {
+					return err
+				}
+				if !swapped {
+					return errBranchCAS
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("persist legacy objects: %v", err)
+			}
+			if err := m.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// First NewManager reopen: legacy inline file must be readable.
+			st1, err := storage.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m1, err := NewManager(st1)
+			if err != nil {
+				_ = st1.Close()
+				t.Fatal(err)
+			}
+			if got, meta, err := m1.Read("legacy", "dir/inline.bin"); err != nil || !bytes.Equal(got, data) || meta.ETag != sha256Hex(data) {
+				_ = m1.Close()
+				t.Fatalf("initial legacy read after reopen mismatch err=%v", err)
+			}
+			tc.mutate(t, m1)
+
+			// The re-encoded directory tree object must still carry the legacy
+			// chunks array for inline.bin.
+			w1 := mustWorkspace(t, m1, "legacy")
+			w1.mu.RLock()
+			_, dirEntry, err := resolvePath(w1.root, "dir", true)
+			var newDirHash string
+			if err == nil && dirEntry != nil && dirEntry.Dir != nil {
+				_, newDirHash = dirEntry.Dir.encode()
+			}
+			w1.mu.RUnlock()
+			if err != nil || dirEntry == nil || newDirHash == "" {
+				_ = m1.Close()
+				t.Fatalf("resolve dir after mutate: entry=%v err=%v", dirEntry, err)
+			}
+			dirObj, ok, err := m1.Store().GetObject("legacy", newDirHash)
+			if err != nil || !ok || dirObj.Kind != storage.KindTree {
+				_ = m1.Close()
+				t.Fatalf("new dir tree object missing ok=%v err=%v", ok, err)
+			}
+			var newDirTJ treeJSON
+			if err := json.Unmarshal(dirObj.Data, &newDirTJ); err != nil {
+				_ = m1.Close()
+				t.Fatalf("decode new dir tree: %v", err)
+			}
+			foundInline := false
+			for _, row := range newDirTJ.Entries {
+				if row.Name != "inline.bin" {
+					continue
+				}
+				foundInline = true
+				if len(row.Chunks) != len(inlineChunks) {
+					_ = m1.Close()
+					t.Fatalf("re-encoded inline entry chunks = %v, want %v", row.Chunks, inlineChunks)
+				}
+				for i := range inlineChunks {
+					if row.Chunks[i] != inlineChunks[i] {
+						_ = m1.Close()
+						t.Fatalf("re-encoded inline chunk[%d] = %s, want %s", i, row.Chunks[i], inlineChunks[i])
+					}
+				}
+			}
+			if !foundInline {
+				_ = m1.Close()
+				t.Fatalf("inline.bin missing from re-encoded dir tree: %s", dirObj.Data)
+			}
+			if err := m1.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Second NewManager reopen: full Read and cross-chunk ReadRange.
+			st2, err := storage.Open(dbPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m2, err := NewManager(st2)
+			if err != nil {
+				_ = st2.Close()
+				t.Fatal(err)
+			}
+			defer m2.Close()
+
+			e := entryOf(t, m2, "legacy", "dir/inline.bin")
+			if e.BlobHash != "" || e.ManifestHash != "" || len(e.Chunks) != len(inlineChunks) || e.ContentHash != sha256Hex(data) {
+				t.Fatalf("legacy inline entry after restart = %+v", e)
+			}
+			got, meta, err := m2.Read("legacy", "dir/inline.bin")
+			if err != nil || !bytes.Equal(got, data) || meta.ETag != sha256Hex(data) || meta.Size != int64(len(data)) {
+				t.Fatalf("full Read after restart mismatch err=%v", err)
+			}
+			crossOff := int64(ChunkSize - 100)
+			part, meta, err := m2.ReadRange("legacy", "dir/inline.bin", crossOff, 200)
+			if err != nil || !bytes.Equal(part, data[crossOff:crossOff+200]) || meta.Size != int64(len(data)) || meta.ETag != sha256Hex(data) {
+				t.Fatalf("cross-chunk ReadRange after restart mismatch err=%v", err)
+			}
+			tailOff := int64(len(data) - 300)
+			tail, meta, err := m2.ReadRange("legacy", "dir/inline.bin", tailOff, 1000)
+			if err != nil || !bytes.Equal(tail, data[tailOff:]) || meta.Size != int64(len(data)) {
+				t.Fatalf("tail ReadRange after restart mismatch err=%v", err)
+			}
+			tc.verify(t, m2)
+		})
+	}
+}
+
 func min64(a, b int64) int64 {
 	if a < b {
 		return a

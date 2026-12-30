@@ -40,9 +40,25 @@ type wsMeta struct {
 }
 
 type commitObj struct {
-	Parent     string `json:"parent"`
-	Tree       string `json:"tree"`
-	Generation int64  `json:"generation"`
+	Parent      string `json:"parent"`
+	Tree        string `json:"tree"`
+	Generation  int64  `json:"generation"`
+	MergeParent string `json:"merge_parent,omitempty"`
+}
+
+// branchState is the live state of one branch. All branches of a workspace
+// are protected by Workspace.mu; roots and entries are immutable snapshots.
+type branchState struct {
+	name       string
+	root       *Tree
+	head       string
+	generation int64
+
+	// lease cache is this Manager's view of the branch lease; only accessed
+	// while holding Workspace.mu.
+	leaseOwner     string
+	leaseEpoch     int64
+	leaseExpiresAt int64
 }
 
 // readStats counts bytes returned by object reads for diagnostics/tests.
@@ -53,10 +69,16 @@ type readStats struct {
 
 // Manager owns all live workspaces and the underlying object store.
 type Manager struct {
-	store *storage.Store
+	store storage.Backend
 	mu    sync.RWMutex
 	ws    map[string]*Workspace
 	reads readStats
+
+	ownerID       string
+	leaseTTL      time.Duration
+	leaseBlocking bool
+	nowMs         func() int64
+	closed        bool
 }
 
 // ObjectReadBytes returns the total object bytes fetched through this manager
@@ -73,9 +95,10 @@ func (m *Manager) ResetReadStats() {
 	m.reads.blob.Store(0)
 }
 
-// Workspace is one live COW tree. Mutations take mu.Lock, persist blobs,
-// trees, commit, meta and the branch CAS in a single SQLite transaction, then
-// atomically swap root/head/generation. Reads take mu.RLock.
+// Workspace is one live COW tree per branch. Mutations take mu.Lock, persist
+// blobs, trees, commit, (main-only) meta and the branch CAS in a single SQLite
+// transaction, then atomically swap that branch's root/head/generation. Reads
+// take mu.RLock briefly to snapshot the immutable branch root.
 type Workspace struct {
 	m         *Manager
 	id        string
@@ -83,19 +106,63 @@ type Workspace struct {
 	readonly  []string
 	createdAt float64
 
-	mu         sync.RWMutex
+	mu       sync.RWMutex
+	branches map[string]*branchState
+
+	// root/head/generation are compatibility mirrors of the main branch.
 	root       *Tree
-	generation int64
 	head       string
+	generation int64
+}
+
+func (w *Workspace) syncMainAliasLocked() {
+	if bs := w.branches[BranchMain]; bs != nil {
+		w.root = bs.root
+		w.head = bs.head
+		w.generation = bs.generation
+	}
+}
+
+// branchLocked returns the named branch. Caller must hold w.mu.
+func (w *Workspace) branchLocked(name string) (*branchState, error) {
+	bs, ok := w.branches[name]
+	if !ok {
+		return nil, errf(404, "branch_not_found", "branch not found: %s", name)
+	}
+	return bs, nil
 }
 
 // NewManager opens the workspace manager and rebuilds every workspace's live
 // tree from the branch heads and metadata stored in SQLite.
-func NewManager(store *storage.Store) (*Manager, error) {
+func NewManager(store storage.Backend, opts ...Option) (*Manager, error) {
 	if store == nil {
 		return nil, errors.New("core: nil storage")
 	}
-	m := &Manager{store: store, ws: map[string]*Workspace{}}
+	if s, ok := store.(*storage.Store); ok && s == nil {
+		return nil, errors.New("core: nil storage")
+	}
+	m := &Manager{
+		store:         store,
+		ws:            map[string]*Workspace{},
+		ownerID:       newOwnerID(),
+		leaseTTL:      defaultLeaseTTL,
+		leaseBlocking: true,
+		nowMs:         func() int64 { return time.Now().UnixMilli() },
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	if m.ownerID == "" {
+		m.ownerID = newOwnerID()
+	}
+	if m.leaseTTL <= 0 {
+		m.leaseTTL = defaultLeaseTTL
+	}
+	if m.nowMs == nil {
+		m.nowMs = func() int64 { return time.Now().UnixMilli() }
+	}
 	metas, err := store.ListWorkspaceMetas()
 	if err != nil {
 		return nil, err
@@ -110,67 +177,177 @@ func NewManager(store *storage.Store) (*Manager, error) {
 		if objectNS == "" {
 			objectNS = id
 		}
-		head, ok, err := store.GetBranch(id, BranchMain)
+		recs, err := store.ListBranches(id)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("core: workspace %s has metadata but no main branch", id)
-		}
-		getObj := func(hash string) (string, []byte, bool, error) {
-			obj, ok, err := m.getObjectFor(id, objectNS, hash)
-			if err != nil || !ok {
-				return "", nil, ok, err
+		branches := make(map[string]*branchState, len(recs))
+		hasMain := false
+		for _, rec := range recs {
+			snap, err := m.loadBranchSnapshotAtHead(id, objectNS, rec.Name, rec.Head, &meta)
+			if err != nil {
+				return nil, err
 			}
-			return obj.Kind, obj.Data, true, nil
+			if rec.Name == BranchMain {
+				hasMain = true
+			}
+			branches[rec.Name] = &branchState{
+				name:       rec.Name,
+				root:       snap.root,
+				head:       snap.head,
+				generation: snap.generation,
+			}
 		}
-		kind, cdata, ok, err := getObj(head)
-		if err != nil {
-			return nil, err
-		}
-		if !ok || kind != storage.KindCommit {
-			return nil, fmt.Errorf("core: workspace %s head commit %s missing or wrong kind", id, head)
-		}
-		var co commitObj
-		if err := json.Unmarshal(cdata, &co); err != nil {
-			return nil, fmt.Errorf("core: decode commit %s: %w", head, err)
-		}
-		root, err := loadTree(co.Tree, getObj)
-		if err != nil {
-			return nil, fmt.Errorf("core: load tree for %s: %w", id, err)
+		if !hasMain {
+			return nil, fmt.Errorf("core: workspace %s has metadata but no main branch", id)
 		}
 		readonly, err := NormalizeReadonly(meta.ReadonlyPrefixes)
 		if err != nil {
 			return nil, fmt.Errorf("core: workspace %s readonly prefixes: %w", id, err)
 		}
-		gen := meta.Generation
-		if gen < 1 {
-			gen = 1
+		w := &Workspace{
+			m:         m,
+			id:        id,
+			objectNS:  objectNS,
+			readonly:  readonly,
+			createdAt: meta.CreatedAt,
+			branches:  branches,
 		}
-		m.ws[id] = &Workspace{
-			m:          m,
-			id:         id,
-			objectNS:   objectNS,
-			readonly:   readonly,
-			createdAt:  meta.CreatedAt,
-			root:       root,
-			generation: gen,
-			head:       head,
-		}
+		w.syncMainAliasLocked()
+		m.ws[id] = w
 	}
 	return m, nil
 }
 
-// Close closes the underlying SQLite store.
-func (m *Manager) Close() error {
-	if m == nil || m.store == nil {
-		return nil
-	}
-	return m.store.Close()
+type branchSnapshot struct {
+	root       *Tree
+	head       string
+	generation int64
+	treeHash   string
 }
 
-// Store exposes the underlying storage for tests and diagnostics.
-func (m *Manager) Store() *storage.Store { return m.store }
+// loadBranchSnapshot reloads a branch's latest head/root/generation from
+// storage. Main's generation is aligned with wsMeta using the same rule as
+// NewManager. It is used when a writer takes over a branch lease with a new
+// epoch so stale in-memory state cannot overwrite another node's commits.
+func (m *Manager) loadBranchSnapshot(id, objectNS, name string, meta *wsMeta) (branchSnapshot, error) {
+	head, ok, err := m.store.GetBranch(id, name)
+	if err != nil {
+		return branchSnapshot{}, err
+	}
+	if !ok {
+		return branchSnapshot{}, errf(404, "branch_not_found", "branch not found: %s", name)
+	}
+	return m.loadBranchSnapshotAtHead(id, objectNS, name, head, meta)
+}
+
+func (m *Manager) loadBranchSnapshotAtHead(id, objectNS, name, head string, meta *wsMeta) (branchSnapshot, error) {
+	getObj := func(hash string) (string, []byte, bool, error) {
+		obj, ok, err := m.getObjectFor(id, objectNS, hash)
+		if err != nil || !ok {
+			return "", nil, ok, err
+		}
+		return obj.Kind, obj.Data, true, nil
+	}
+	kind, cdata, ok, err := getObj(head)
+	if err != nil {
+		return branchSnapshot{}, err
+	}
+	if !ok || kind != storage.KindCommit {
+		return branchSnapshot{}, fmt.Errorf("core: workspace %s branch %s head commit %s missing or wrong kind", id, name, head)
+	}
+	var co commitObj
+	if err := json.Unmarshal(cdata, &co); err != nil {
+		return branchSnapshot{}, fmt.Errorf("core: decode commit %s: %w", head, err)
+	}
+	root, err := loadTree(co.Tree, getObj)
+	if err != nil {
+		return branchSnapshot{}, fmt.Errorf("core: load tree for %s branch %s: %w", id, name, err)
+	}
+	gen := co.Generation
+	if name == BranchMain {
+		if meta == nil {
+			obj, ok, err := m.store.GetObject(id, storage.MetaHash)
+			if err != nil {
+				return branchSnapshot{}, err
+			}
+			if !ok || obj.Kind != storage.KindMeta {
+				return branchSnapshot{}, errInternal("workspace %s metadata missing", id)
+			}
+			var mmeta wsMeta
+			if err := json.Unmarshal(obj.Data, &mmeta); err != nil {
+				return branchSnapshot{}, fmt.Errorf("core: decode metadata for %s: %w", id, err)
+			}
+			meta = &mmeta
+		}
+		gen = meta.Generation
+		if gen < 1 {
+			gen = 1
+		}
+	}
+	return branchSnapshot{root: root, head: head, generation: gen, treeHash: co.Tree}, nil
+}
+
+// Close releases all branch leases still held by this Manager and then closes
+// the underlying store. It is idempotent: repeated calls return nil.
+func (m *Manager) Close() error {
+	if m == nil {
+		return nil
+	}
+	type heldLease struct {
+		ns     string
+		branch string
+		owner  string
+		epoch  int64
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	var held []heldLease
+	for id, w := range m.ws {
+		w.mu.Lock()
+		for _, bs := range w.branches {
+			if bs.leaseOwner == m.ownerID && bs.leaseEpoch > 0 {
+				held = append(held, heldLease{ns: id, branch: bs.name, owner: bs.leaseOwner, epoch: bs.leaseEpoch})
+				bs.leaseOwner = ""
+				bs.leaseEpoch = 0
+				bs.leaseExpiresAt = 0
+			}
+		}
+		w.mu.Unlock()
+	}
+	store := m.store
+	m.mu.Unlock()
+	if store == nil {
+		return nil
+	}
+	var releaseErr error
+	for _, h := range held {
+		err := store.RunTx(h.ns, func(tx storage.TxOps) error {
+			_, err := storage.ReleaseLease(tx, h.branch, h.owner, h.epoch)
+			return err
+		})
+		if err != nil && releaseErr == nil {
+			releaseErr = err
+		}
+	}
+	closeErr := store.Close()
+	if releaseErr != nil {
+		return releaseErr
+	}
+	return closeErr
+}
+
+// Store exposes the underlying storage for tests and diagnostics. It returns
+// nil when the Manager was constructed with a non-*storage.Store Backend
+// wrapper; production code must use the Backend interface instead.
+func (m *Manager) Store() *storage.Store {
+	s, _ := m.store.(*storage.Store)
+	return s
+}
 
 func (m *Manager) getObjectFor(ns, objectNS, hash string) (storage.Object, bool, error) {
 	obj, ok, err := m.store.GetObject(ns, hash)
@@ -215,7 +392,10 @@ func (m *Manager) lookupWorkspace(id string) (*Workspace, error) {
 
 func (w *Workspace) info() WorkspaceInfo {
 	w.mu.RLock()
-	gen := w.generation
+	gen := int64(1)
+	if bs := w.branches[BranchMain]; bs != nil {
+		gen = bs.generation
+	}
 	w.mu.RUnlock()
 	return WorkspaceInfo{ID: w.id, Generation: gen, CreatedAt: w.createdAt}
 }
@@ -253,7 +433,7 @@ func (m *Manager) CreateWorkspace(id string, readonlyPrefixes []string) (Workspa
 	}
 	metaData, _ := json.Marshal(meta)
 
-	err = m.store.WithTx(id, func(tx *storage.Tx) error {
+	err = m.store.RunTx(id, func(tx storage.TxOps) error {
 		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: treeHash, Kind: storage.KindTree, Data: treeData}); err != nil {
 			return err
 		}
@@ -279,15 +459,16 @@ func (m *Manager) CreateWorkspace(id string, readonlyPrefixes []string) (Workspa
 		return WorkspaceInfo{}, err
 	}
 	w := &Workspace{
-		m:          m,
-		id:         id,
-		objectNS:   id,
-		readonly:   readonly,
-		createdAt:  createdAt,
-		root:       root,
-		generation: 1,
-		head:       commitHash,
+		m:         m,
+		id:        id,
+		objectNS:  id,
+		readonly:  readonly,
+		createdAt: createdAt,
+		branches: map[string]*branchState{
+			BranchMain: {name: BranchMain, root: root, head: commitHash, generation: 1},
+		},
 	}
+	w.syncMainAliasLocked()
 	m.ws[id] = w
 	return WorkspaceInfo{ID: id, Generation: 1, CreatedAt: createdAt}, nil
 }
@@ -361,8 +542,13 @@ func (m *Manager) CloneWorkspace(srcID, newID string) (WorkspaceInfo, error) {
 	}
 
 	src.mu.RLock()
-	root := src.root
-	head := src.head
+	srcMain := src.branches[BranchMain]
+	if srcMain == nil {
+		src.mu.RUnlock()
+		return WorkspaceInfo{}, errf(404, "branch_not_found", "branch not found: %s", BranchMain)
+	}
+	root := srcMain.root
+	head := srcMain.head
 	objectNS := src.objectNS
 	readonly := append([]string(nil), src.readonly...)
 	rootHash := root.Hash()
@@ -384,7 +570,7 @@ func (m *Manager) CloneWorkspace(srcID, newID string) (WorkspaceInfo, error) {
 	}
 	metaData, _ := json.Marshal(meta)
 
-	err := m.store.WithTx(newID, func(tx *storage.Tx) error {
+	err := m.store.RunTx(newID, func(tx storage.TxOps) error {
 		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
 			return err
 		}
@@ -407,15 +593,16 @@ func (m *Manager) CloneWorkspace(srcID, newID string) (WorkspaceInfo, error) {
 		return WorkspaceInfo{}, err
 	}
 	w := &Workspace{
-		m:          m,
-		id:         newID,
-		objectNS:   objectNS,
-		readonly:   readonly,
-		createdAt:  createdAt,
-		root:       root,
-		generation: 1,
-		head:       commitHash,
+		m:         m,
+		id:        newID,
+		objectNS:  objectNS,
+		readonly:  readonly,
+		createdAt: createdAt,
+		branches: map[string]*branchState{
+			BranchMain: {name: BranchMain, root: root, head: commitHash, generation: 1},
+		},
 	}
+	w.syncMainAliasLocked()
 	m.ws[newID] = w
 	return WorkspaceInfo{ID: newID, Generation: 1, CreatedAt: createdAt}, nil
 }
@@ -432,7 +619,7 @@ type pendingObject struct {
 // oldRoot is the previous root (may be nil); unchanged subtrees (same effective
 // child tree hash) are skipped so a single-file edit only writes the tree
 // objects along the modified path instead of the whole tree.
-func putTreeObjects(tx *storage.Tx, oldRoot, newRoot *Tree) error {
+func putTreeObjects(tx storage.TxOps, oldRoot, newRoot *Tree) error {
 	data, hash := newRoot.encode()
 	if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: hash, Kind: storage.KindTree, Data: data}); err != nil {
 		return err
@@ -470,43 +657,85 @@ func putTreeObjects(tx *storage.Tx, oldRoot, newRoot *Tree) error {
 	return nil
 }
 
-// commitLocked persists newRoot and its pending blobs/manifests, the commit
-// object, the updated workspace metadata and the branch CAS in one
-// transaction, then atomically publishes the new root and bumps generation.
-// Caller must hold w.mu for writing.
+// commitLocked is the compatibility entry point used by existing callers/tests
+// to commit to the main branch. Caller must hold w.mu for writing.
 func (w *Workspace) commitLocked(newRoot *Tree, pending []pendingObject) error {
-	newGen := w.generation + 1
-	_, treeHash := newRoot.encode()
-	commitData, _ := json.Marshal(commitObj{Parent: w.head, Tree: treeHash, Generation: newGen})
-	commitHash := hashDomain("commit", commitData)
-	meta := wsMeta{
-		ID:               w.id,
-		ObjectNS:         w.objectNS,
-		ReadonlyPrefixes: w.readonly,
-		CreatedAt:        w.createdAt,
-		Generation:       newGen,
-		TreeHash:         treeHash,
-		Head:             commitHash,
-		ParentCommit:     w.head,
+	bs := w.branches[BranchMain]
+	if bs == nil {
+		return errf(404, "branch_not_found", "branch not found: %s", BranchMain)
 	}
-	metaData, _ := json.Marshal(meta)
+	ticket, err := w.m.ensureLeaseLockedNoWait(w, bs)
+	if err != nil {
+		return err
+	}
+	return w.commitBranchLocked(bs, ticket, newRoot, pending, "")
+}
 
-	err := w.m.store.WithTx(w.id, func(tx *storage.Tx) error {
+// commitBranchLocked persists newRoot and its pending blobs/manifests, the
+// commit object, main-only workspace metadata and the branch CAS in one
+// transaction, then atomically publishes the new root and bumps generation.
+// Caller must hold w.mu for writing and bs must still be the live branch.
+func (w *Workspace) commitBranchLocked(bs *branchState, ticket leaseTicket, newRoot *Tree, pending []pendingObject, mergeParent string) error {
+	err := w.commitBranchRawLocked(bs, ticket, newRoot, pending, mergeParent)
+	if err != nil {
+		if errors.Is(err, errBranchCAS) {
+			return errInternal("branch head changed concurrently for workspace %s", w.id)
+		}
+		return err
+	}
+	return nil
+}
+
+// commitBranchRawLocked is commitBranchLocked without translating a CAS
+// mismatch, so MergeBranch can report branch_head_moved instead.
+func (w *Workspace) commitBranchRawLocked(bs *branchState, ticket leaseTicket, newRoot *Tree, pending []pendingObject, mergeParent string) error {
+	if bs == nil || w.branches[bs.name] != bs {
+		name := ""
+		if bs != nil {
+			name = bs.name
+		}
+		return errf(404, "branch_not_found", "branch not found: %s", name)
+	}
+	newGen := bs.generation + 1
+	_, treeHash := newRoot.encode()
+	commitData, _ := json.Marshal(commitObj{Parent: bs.head, Tree: treeHash, Generation: newGen, MergeParent: mergeParent})
+	commitHash := hashDomain("commit", commitData)
+	var metaData []byte
+	if bs.name == BranchMain {
+		meta := wsMeta{
+			ID:               w.id,
+			ObjectNS:         w.objectNS,
+			ReadonlyPrefixes: w.readonly,
+			CreatedAt:        w.createdAt,
+			Generation:       newGen,
+			TreeHash:         treeHash,
+			Head:             commitHash,
+			ParentCommit:     bs.head,
+		}
+		metaData, _ = json.Marshal(meta)
+	}
+
+	err := w.m.store.RunTx(w.id, func(tx storage.TxOps) error {
+		if err := storage.CheckLease(tx, bs.name, ticket.owner, ticket.epoch, w.m.nowMs()); err != nil {
+			return err
+		}
 		for _, p := range pending {
 			if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: p.hash, Kind: p.kind, Data: p.data}); err != nil {
 				return err
 			}
 		}
-		if err := putTreeObjects(tx, w.root, newRoot); err != nil {
+		if err := putTreeObjects(tx, bs.root, newRoot); err != nil {
 			return err
 		}
 		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
 			return err
 		}
-		if err := tx.PutObject(storage.Object{Hash: storage.MetaHash, Kind: storage.KindMeta, Data: metaData}); err != nil {
-			return err
+		if bs.name == BranchMain {
+			if err := tx.PutObject(storage.Object{Hash: storage.MetaHash, Kind: storage.KindMeta, Data: metaData}); err != nil {
+				return err
+			}
 		}
-		ok, err := tx.CASBranch(BranchMain, w.head, commitHash)
+		ok, err := tx.CASBranch(bs.name, bs.head, commitHash)
 		if err != nil {
 			return err
 		}
@@ -516,13 +745,17 @@ func (w *Workspace) commitLocked(newRoot *Tree, pending []pendingObject) error {
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, errBranchCAS) {
-			return errInternal("branch head changed concurrently for workspace %s", w.id)
+		if errors.Is(err, storage.ErrLeaseFenced) {
+			w.clearLeaseCacheLocked(bs)
+			return errLeaseFenced(bs.name)
 		}
 		return err
 	}
-	w.root = newRoot
-	w.head = commitHash
-	w.generation = newGen
+	bs.root = newRoot
+	bs.head = commitHash
+	bs.generation = newGen
+	if bs.name == BranchMain {
+		w.syncMainAliasLocked()
+	}
 	return nil
 }
