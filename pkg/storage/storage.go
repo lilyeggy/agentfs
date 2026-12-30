@@ -51,6 +51,8 @@ type Backend interface {
 	ListBranches(ns string) ([]BranchRecord, error)
 	ListWorkspaceMetas() ([]MetaRecord, error)
 	DeleteWorkspace(ns string) error
+	AcquireLease(ns, branch, owner string, ttlMs, nowMs int64) (AcquireLeaseResult, error)
+	ReleaseLease(ns, branch, owner string, epoch int64) (bool, error)
 	Close() error
 }
 
@@ -227,6 +229,32 @@ func (s *Store) RunTx(ns string, fn func(TxOps) error) error {
 		return errors.New("storage: nil transaction callback")
 	}
 	return s.WithTx(ns, func(tx *Tx) error { return fn(tx) })
+}
+
+// AcquireLease atomically acquires or renews the branch lease in one
+// transaction. It is the Backend-level counterpart of the package-level
+// AcquireLease helper used inside RunTx.
+func (s *Store) AcquireLease(ns, branch, owner string, ttlMs, nowMs int64) (AcquireLeaseResult, error) {
+	var res AcquireLeaseResult
+	err := s.RunTx(ns, func(tx TxOps) error {
+		var err error
+		res, err = AcquireLease(tx, branch, owner, ttlMs, nowMs)
+		return err
+	})
+	return res, err
+}
+
+// ReleaseLease atomically releases the branch lease in one transaction when
+// owner and epoch match. It is the Backend-level counterpart of the
+// package-level ReleaseLease helper used inside RunTx.
+func (s *Store) ReleaseLease(ns, branch, owner string, epoch int64) (bool, error) {
+	var released bool
+	err := s.RunTx(ns, func(tx TxOps) error {
+		var err error
+		released, err = ReleaseLease(tx, branch, owner, epoch)
+		return err
+	})
+	return released, err
 }
 
 // GetObject reads one object in the transaction's namespace.

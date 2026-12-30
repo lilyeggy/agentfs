@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -18,22 +19,43 @@ import (
 	"agentfs/pkg/fsfuse"
 	"agentfs/pkg/httpapi"
 	"agentfs/pkg/storage"
+	"agentfs/pkg/storage/remote"
 )
 
 func main() {
 	addr := flag.String("addr", ":8790", "HTTP listen address")
-	dbPath := flag.String("db", "agentfs.db", "SQLite database path")
+	dbPath := flag.String("db", "agentfs.db", "SQLite database path (local storage mode)")
 	fuseRoot := flag.String("fuse-root", "/run/agentfs", "FUSE mount root (empty string disables FUSE)")
 	fuseDebug := flag.Bool("fuse-debug", false, "enable go-fuse debug logging")
+	remoteStorage := flag.String("remote-storage", "", "remote storage base URL (non-empty selects remote mode; no local --db file is created)")
+	leaseBlocking := flag.Bool("lease-blocking", true, "wait boundedly when another owner holds a branch lease (false returns 409 lease_held immediately)")
+	ownerID := flag.String("owner-id", "", "writer identity used for branch leases (empty auto-generates)")
 	flag.Parse()
 
-	st, err := storage.Open(*dbPath)
-	if err != nil {
-		log.Fatalf("agentfsd: open storage %s: %v", *dbPath, err)
+	var (
+		backend storage.Backend
+		mode    string
+	)
+	if *remoteStorage != "" {
+		backend = remote.New(*remoteStorage)
+		mode = fmt.Sprintf("remote storage (url=%s)", *remoteStorage)
+	} else {
+		st, err := storage.Open(*dbPath)
+		if err != nil {
+			log.Fatalf("agentfsd: open storage %s: %v", *dbPath, err)
+		}
+		backend = st
+		mode = fmt.Sprintf("local sqlite (db=%s)", *dbPath)
 	}
-	mgr, err := core.NewManager(st)
+	log.Printf("agentfsd: storage: %s", mode)
+
+	opts := []core.Option{core.WithLeaseBlocking(*leaseBlocking)}
+	if *ownerID != "" {
+		opts = append(opts, core.WithOwnerID(*ownerID))
+	}
+	mgr, err := core.NewManager(backend, opts...)
 	if err != nil {
-		_ = st.Close()
+		_ = backend.Close()
 		log.Fatalf("agentfsd: load workspaces: %v", err)
 	}
 
@@ -62,7 +84,11 @@ func main() {
 		Handler:           httpapi.New(mgr),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	log.Printf("agentfsd: listening on %s (db=%s)", ln.Addr(), *dbPath)
+	if *remoteStorage != "" {
+		log.Printf("agentfsd: listening on %s (remote storage url=%s)", ln.Addr(), *remoteStorage)
+	} else {
+		log.Printf("agentfsd: listening on %s (db=%s)", ln.Addr(), *dbPath)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

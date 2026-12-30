@@ -20,6 +20,20 @@ type LeaseRecord struct {
 // unexpired lease for a branch (wrong owner, stale epoch, released or expired).
 var ErrLeaseFenced = errors.New("storage: lease fenced")
 
+// ErrBranchCAS is the shared sentinel for a failed branch compare-and-swap
+// (create/update/delete). Local transactions return it directly when core
+// detects !ok; remote backends map the server's branch_cas_failed response to
+// this same sentinel so core's existing errors.Is checks work unchanged.
+var ErrBranchCAS = errors.New("storage: branch CAS failed")
+
+// leaseGuardTx is an optional TxOps extension for remote staged transactions.
+// When present, CheckLease records a deferred check_lease operation instead of
+// reading the lease row over the network; the server re-executes the real
+// CheckLease inside its local transaction for atomic fencing.
+type leaseGuardTx interface {
+	CheckLeaseGuard(branch, owner string, epoch, nowMs int64) error
+}
+
 // AcquireLeaseResult describes the outcome of AcquireLease.
 type AcquireLeaseResult struct {
 	Granted      bool
@@ -105,6 +119,9 @@ func AcquireLease(tx TxOps, branch, newOwner string, ttlMs, nowMs int64) (Acquir
 func CheckLease(tx TxOps, branch, owner string, epoch, nowMs int64) error {
 	if tx == nil {
 		return errors.New("storage: nil transaction")
+	}
+	if g, ok := tx.(leaseGuardTx); ok {
+		return g.CheckLeaseGuard(branch, owner, epoch, nowMs)
 	}
 	if owner == "" {
 		return fmt.Errorf("%w: empty owner for branch %s", ErrLeaseFenced, branch)

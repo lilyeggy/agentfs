@@ -9,8 +9,10 @@ generation counters and ETags.
 ## Layout
 
 ```
-cmd/agentfsd/        daemon CLI (HTTP + optional FUSE mount)
-pkg/storage/         SQLite storage: objects / branches, CAS, transactions
+cmd/agentfs-stored/  standalone storage node (HTTP /v1/storage/, owns SQLite)
+cmd/agentfsd/        compute/API daemon CLI (local SQLite or remote storage)
+pkg/storage/         SQLite storage: objects / branches, CAS, transactions, leases
+pkg/storage/remote/  remote storage.Backend HTTP client + server handler
 pkg/core/            COW tree, workspaces, files, state, clone, symlinks
 pkg/httpapi/         HTTP API v0 handler
 pkg/fsfuse/          Linux FUSE mount (fuse_linux.go) + non-Linux stub
@@ -37,9 +39,12 @@ Flags:
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--addr` | `:8790` | HTTP listen address |
-| `--db` | `agentfs.db` | SQLite database path (relative to the working directory); `-wal`/`-shm` sidecars appear next to it |
+| `--db` | `agentfs.db` | SQLite database path in local mode (relative to the working directory); `-wal`/`-shm` sidecars appear next to it. Ignored in remote mode |
 | `--fuse-root` | `/run/agentfs` | global FUSE mountpoint; pass `--fuse-root=""` to disable FUSE entirely |
 | `--fuse-debug` | `false` | verbose go-fuse debug logging |
+| `--remote-storage` | `""` | non-empty selects remote storage mode with this base URL (for example `http://127.0.0.1:8791`); no local `--db` file is opened or created |
+| `--lease-blocking` | `true` | wait boundedly for another owner's unexpired branch lease; `false` returns 409 `lease_held` immediately |
+| `--owner-id` | `""` | writer identity for branch leases (empty auto-generates a random id) |
 
 If mounting FUSE fails (non-Linux, missing `/dev/fuse`, permissions), the
 daemon logs a warning and keeps serving HTTP. `SIGINT`/`SIGTERM` trigger a
@@ -212,10 +217,11 @@ Ports: `smoke.sh` uses `AGENTFS_SMOKE_PORT` (default 18791); `run-demo.sh` and
 ## Storage backend interface and branch leases
 
 - `pkg/storage` exposes `storage.Backend` (`RunTx`, `GetObject`, `GetBranch`,
-  `ListBranches`, `ListWorkspaceMetas`, `DeleteWorkspace`, `Close`) and
-  `storage.TxOps` (object/branch operations plus `GetLease`/`PutLease`). The
-  core `Manager` depends only on `Backend`; `NewManager(store, opts...)` accepts
-  `WithOwnerID`, `WithLeaseTTL`, `WithLeaseBlocking` and `WithClock`.
+  `ListBranches`, `ListWorkspaceMetas`, `DeleteWorkspace`, `AcquireLease`,
+  `ReleaseLease`, `Close`) and `storage.TxOps` (object/branch operations plus
+  `GetLease`/`PutLease`). The core `Manager` depends only on `Backend`;
+  `NewManager(store, opts...)` accepts `WithOwnerID`, `WithLeaseTTL`,
+  `WithLeaseBlocking` and `WithClock`.
 - Branch leases live in the separate `branch_leases` table (not `branches`),
   keyed by `(ns, name)` with `owner`, monotonic `epoch` and millisecond
   `expires_at`. Rows are never deleted; release sets `owner=""` and
@@ -229,11 +235,138 @@ Ports: `smoke.sh` uses `AGENTFS_SMOKE_PORT` (default 18791); `run-demo.sh` and
   (immediate with `WithLeaseBlocking(false)`; default blocking waits boundedly
   up to 10s). `409 lease_fenced`: the writer's owner/epoch/expiry no longer
   matches the current lease row inside the transaction.
-- Scope: no HTTP lease endpoints yet, no cross-node real-time read-cache
-  invalidation, and the 2s default TTL assumes roughly synchronized node local
-  clocks. Transactions use SQLite `_txlock=immediate` so multiple Store
-  instances sharing one database file serialize writes without busy-snapshot
-  errors.
+- Scope: the agent-facing HTTP API (`pkg/httpapi`) has no lease endpoints yet
+  (leases are managed automatically by core writes and by the internal
+  `/v1/storage/lease/...` protocol in remote mode), no cross-node real-time
+  read-cache invalidation, and the 2s default TTL assumes roughly synchronized
+  node local clocks. Transactions use SQLite `_txlock=immediate` so multiple
+  Store instances sharing one database file serialize writes without
+  busy-snapshot errors.
+
+## 存算分离远端存储模式 (remote storage mode)
+
+```
+  +------------------+       +------------------+       +------------------+
+  | stateless node A |       | stateless node B |       | stateless node C |
+  |    agentfsd      |  ...  |    agentfsd      |  ...  |    agentfsd      |
+  +--------+---------+       +--------+---------+       +--------+---------+
+           |                          |                          |
+           +------------- HTTP /v1/storage/ (JSON RPC) ----------+
+                                      |
+                         +------------v------------+
+                         |     agentfs-stored      |
+                         |  remote.NewHandler(st)  |
+                         +------------+------------+
+                                      |
+                         +------------v------------+
+                         | local SQLite (WAL,      |
+                         | synchronous=FULL,       |
+                         | _txlock=immediate)      |
+                         +-------------------------+
+```
+
+`pkg/storage/remote` implements `storage.Backend` on the compute side
+(`remote.Client`, stdlib only) and the matching HTTP handler on the storage
+side (`remote.NewHandler(storage.Backend)`). `cmd/agentfs-stored` owns the
+SQLite database; any number of `agentfsd --remote-storage URL` compute nodes
+can share it. Compute nodes are stateless: they rebuild workspace trees from
+the storage server at startup and never open or create a local database file
+in remote mode.
+
+### Quick manual demo (three terminals)
+
+Build once:
+
+```sh
+go build -o agentfs-stored ./cmd/agentfs-stored
+go build -o agentfsd ./cmd/agentfsd
+```
+
+Terminal 1 — storage node (owns SQLite WAL/FULL):
+
+```sh
+./agentfs-stored --addr 127.0.0.1:8791 --db ./agentfs-storage.db
+```
+
+Terminal 2 — compute node A (`--fuse-root=""` disables FUSE on all platforms):
+
+```sh
+./agentfsd --addr 127.0.0.1:8790 --remote-storage http://127.0.0.1:8791 \
+  --fuse-root="" --lease-blocking=false --owner-id node-a
+```
+
+Create a workspace, write/read, fork and merge (agent HTTP API):
+
+```sh
+BASE=http://127.0.0.1:8790
+curl -sS -X POST "$BASE/v1/workspaces" -H 'Content-Type: application/json' -d '{"id":"demo"}'
+curl -sS -X PUT "$BASE/v1/workspaces/demo/file?path=hello.txt" --data-binary 'hello remote'
+curl -sS "$BASE/v1/workspaces/demo/read?path=hello.txt"
+curl -sS -X POST "$BASE/v1/workspaces/demo/branches" -H 'Content-Type: application/json' \
+  -d '{"name":"agent/x","from":"main"}'
+curl -sS -X PUT "$BASE/v1/workspaces/demo/file?path=branch.txt&branch=agent/x" --data-binary 'from branch'
+curl -sS -X POST "$BASE/v1/workspaces/demo/merge" -H 'Content-Type: application/json' \
+  -d '{"src_branch":"agent/x","dst_branch":"main"}'
+curl -sS "$BASE/v1/workspaces/demo/read?path=branch.txt"
+```
+
+Terminal 3 — compute node B on another port, started after the workspace
+exists so its startup workspace discovery sees `demo`:
+
+```sh
+./agentfsd --addr 127.0.0.1:8792 --remote-storage http://127.0.0.1:8791 \
+  --fuse-root="" --lease-blocking=false --owner-id node-b
+curl -sS "http://127.0.0.1:8792/v1/workspaces/demo/read?path=hello.txt"
+```
+
+Kill compute node A (for example `kill -9` / close its terminal), start a new
+`agentfsd` process pointing at the same `--remote-storage`, and the workspace
+data is still readable. With the default `--lease-blocking=true`, a write
+waits for the dead node's lease TTL to expire, takes over with a new epoch and
+succeeds:
+
+```sh
+./agentfsd --addr 127.0.0.1:8790 --remote-storage http://127.0.0.1:8791 \
+  --fuse-root="" --owner-id node-a2
+curl -sS "http://127.0.0.1:8790/v1/workspaces/demo/read?path=branch.txt"
+curl -sS -X PUT "http://127.0.0.1:8790/v1/workspaces/demo/file?path=after.txt" --data-binary 'after restart'
+```
+
+### Protocol and design notes
+
+- **Batched atomic commit**: `Client.RunTx` stages callback writes in an
+  isolated `stagedTx` and sends one ordered batch to `POST /v1/storage/tx`.
+  The server executes every operation inside one `Backend.RunTx` transaction,
+  so objects/trees/commits/meta/CAS either all commit or all roll back. A
+  callback error or panic sends nothing. `check_lease` is also staged and
+  re-executed server-side inside the real transaction, so fencing is atomic
+  with the writes and CAS. No network transaction is held open across the
+  callback.
+- **Atomic lease RPC**: `AcquireLease`/`ReleaseLease` are dedicated
+  `Backend` methods mapped to single server-side transactions
+  (`/v1/storage/lease/acquire` and `/release`). This avoids a cross-network
+  read-modify-write race when several compute nodes contend for the same
+  branch lease.
+- **Server-side fencing**: every write transaction checks the lease inside the
+  storage server's local transaction before objects or branch refs change. A
+  stale owner/epoch/expiry returns 409 `lease_fenced`, rolls back all staged
+  writes, and leaves the branch head unchanged.
+- **Endpoints**: `GET /v1/storage/healthz`, `POST /v1/storage/tx`,
+  `GET /v1/storage/object?ns=&hash=`, `GET /v1/storage/branch?ns=&name=`,
+  `GET /v1/storage/branches?ns=`, `GET /v1/storage/metas`,
+  `POST /v1/storage/delete-workspace`, `POST /v1/storage/lease/acquire`,
+  `POST /v1/storage/lease/release`, `GET /v1/storage/lease?ns=&branch=`.
+  All parameters travel in query strings or JSON bodies (never path segments),
+  so branch names containing `/` (such as `agent/x`) work unchanged.
+- **Boundaries**: storage RPCs have no authentication/authorization and should
+  only listen on a trusted private network. Lease expiry uses client-supplied
+  `now_ms` timestamps (`WithClock`), so clock drift between compute nodes is
+  assumed to be small relative to the lease TTL. Between two already-running
+  compute nodes, a non-lease-holder's in-memory read view does not observe the
+  other node's latest commits in real time; taking over a lease with a new
+  epoch reloads the branch snapshot from storage, and a restarted compute node
+  reloads everything. Cross-node real-time directory/workspace discovery and
+  read-cache invalidation are future work.
 
 ## Implemented vs intentionally cut
 
@@ -243,9 +376,10 @@ same-workspace multi-branch fork/delete with O(1) snapshots and restores,
 three-way merge with conflict reporting and fast-forward/no-op paths, CDC
 chunked large files with manifest v2 and legacy v1/inline read compatibility,
 partial Range reads (core/HTTP/FUSE), storage `Backend`/`TxOps` abstraction,
-branch leases with fencing, restart recovery from branch heads +
-commit chain + main metadata, Linux FUSE mount, daemon CLI, concurrency and
-crash-recovery tests.
+branch leases with fencing, remote storage backend (`pkg/storage/remote`,
+`cmd/agentfs-stored`) with stateless compute nodes, restart recovery from
+branch heads + commit chain + main metadata, Linux FUSE mount, daemon CLI,
+concurrency, crash-recovery and multi-process tests.
 
 Intentionally not implemented tonight (per task scope):
 

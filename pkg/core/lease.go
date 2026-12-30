@@ -103,10 +103,7 @@ func (m *Manager) applyLeaseLocked(w *Workspace, bs *branchState, res storage.Ac
 			// Best-effort release so a later retry gets a new epoch and retries
 			// the snapshot reload instead of renewing an unsynced lease.
 			owner, epoch := res.Lease.Owner, res.Lease.Epoch
-			_ = m.store.RunTx(w.id, func(tx storage.TxOps) error {
-				_, releaseErr := storage.ReleaseLease(tx, bs.name, owner, epoch)
-				return releaseErr
-			})
+			_, _ = m.store.ReleaseLease(w.id, bs.name, owner, epoch)
 			return err
 		}
 		bs.root = snap.root
@@ -127,13 +124,7 @@ func (m *Manager) acquireLeaseOnce(ns, branch string) (storage.AcquireLeaseResul
 	if ttlMs <= 0 {
 		ttlMs = 1
 	}
-	var res storage.AcquireLeaseResult
-	err := m.store.RunTx(ns, func(tx storage.TxOps) error {
-		var err error
-		res, err = storage.AcquireLease(tx, branch, m.ownerID, ttlMs, m.nowMs())
-		return err
-	})
-	return res, err
+	return m.store.AcquireLease(ns, branch, m.ownerID, ttlMs, m.nowMs())
 }
 
 // acquireBranchLeaseWithWait acquires/renews this Manager's lease for branch.
@@ -283,12 +274,7 @@ func (m *Manager) AcquireBranchLease(id, branch, owner string, ttl time.Duration
 	if ttlMs <= 0 {
 		ttlMs = 1
 	}
-	var res storage.AcquireLeaseResult
-	err = m.store.RunTx(id, func(tx storage.TxOps) error {
-		var err error
-		res, err = storage.AcquireLease(tx, branch, owner, ttlMs, m.nowMs())
-		return err
-	})
+	res, err := m.store.AcquireLease(id, branch, owner, ttlMs, m.nowMs())
 	if err != nil {
 		return LeaseInfo{}, err
 	}
@@ -332,12 +318,7 @@ func (m *Manager) ReleaseBranchLease(id, branch, owner string, epoch int64) erro
 	if !ok {
 		return errf(404, "branch_not_found", "branch not found: %s", branch)
 	}
-	var released bool
-	err = m.store.RunTx(id, func(tx storage.TxOps) error {
-		var err error
-		released, err = storage.ReleaseLease(tx, branch, owner, epoch)
-		return err
-	})
+	released, err := m.store.ReleaseLease(id, branch, owner, epoch)
 	if err != nil {
 		return err
 	}

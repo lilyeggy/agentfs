@@ -19,7 +19,7 @@ const (
 	StatePath = ".agent/state.json"
 )
 
-var errBranchCAS = errors.New("core: branch CAS failed")
+var errBranchCAS = storage.ErrBranchCAS
 
 // WorkspaceInfo is the public workspace record returned by the HTTP API.
 type WorkspaceInfo struct {
@@ -326,11 +326,7 @@ func (m *Manager) Close() error {
 	}
 	var releaseErr error
 	for _, h := range held {
-		err := store.RunTx(h.ns, func(tx storage.TxOps) error {
-			_, err := storage.ReleaseLease(tx, h.branch, h.owner, h.epoch)
-			return err
-		})
-		if err != nil && releaseErr == nil {
+		if _, err := store.ReleaseLease(h.ns, h.branch, h.owner, h.epoch); err != nil && releaseErr == nil {
 			releaseErr = err
 		}
 	}
