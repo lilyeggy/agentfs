@@ -310,6 +310,24 @@ func (s *Store) CASBranch(ns, name, oldHead, newHead string) (bool, error) {
 // MetaHash is the fixed object key under which workspace metadata is stored.
 const MetaHash = "__workspace__"
 
+// DeleteWorkspace removes a workspace's metadata object and all of its branch
+// rows in one transaction scoped to ns. Content-addressed objects are left in
+// place (no GC by design; clones may still reference shared objects).
+func (s *Store) DeleteWorkspace(ns string) error {
+	if ns == "" {
+		return errors.New("storage: empty namespace")
+	}
+	return s.WithTx(ns, func(tx *Tx) error {
+		if _, err := tx.tx.Exec(`DELETE FROM branches WHERE ns = ?`, tx.ns); err != nil {
+			return fmt.Errorf("storage: delete branches %s: %w", tx.ns, err)
+		}
+		if _, err := tx.tx.Exec(`DELETE FROM objects WHERE ns = ? AND hash = ?`, tx.ns, MetaHash); err != nil {
+			return fmt.Errorf("storage: delete meta %s: %w", tx.ns, err)
+		}
+		return nil
+	})
+}
+
 // MetaRecord is a workspace metadata object together with its namespace.
 type MetaRecord struct {
 	NS   string
