@@ -25,7 +25,7 @@ type Entry struct {
 	Mtime        int64  // unix seconds
 	Size         int64
 	BlobHash     string   // small file: sha256(content)
-	Chunks       []string // large file: sha256 of each fixed-size chunk
+	Chunks       []string // legacy only: sha256 of each fixed-size chunk; never written by encode
 	ManifestHash string   // large file: hash of the manifest object (kind meta)
 	ContentHash  string   // sha256 of the whole content (ETag)
 	LinkTarget   string
@@ -86,7 +86,7 @@ type treeEntryJSON struct {
 	Mtime        int64    `json:"mtime"`
 	Size         int64    `json:"size"`
 	BlobHash     string   `json:"blob_hash,omitempty"`
-	Chunks       []string `json:"chunks,omitempty"`
+	Chunks       []string `json:"chunks,omitempty"` // legacy decode only; encode never sets this
 	ManifestHash string   `json:"manifest_hash,omitempty"`
 	ContentHash  string   `json:"content_hash,omitempty"`
 	LinkTarget   string   `json:"link_target,omitempty"`
@@ -106,6 +106,8 @@ func (t *Tree) encode() ([]byte, string) {
 		tj := treeJSON{Entries: make([]treeEntryJSON, 0, len(names))}
 		for _, name := range names {
 			e := t.entries[name]
+			// Chunks is intentionally not copied here: new tree JSON never
+			// embeds chunk hash lists (they live in the manifest object).
 			row := treeEntryJSON{
 				Name:         name,
 				Type:         e.Type,
@@ -113,7 +115,6 @@ func (t *Tree) encode() ([]byte, string) {
 				Mtime:        e.Mtime,
 				Size:         e.Size,
 				BlobHash:     e.BlobHash,
-				Chunks:       e.Chunks,
 				ManifestHash: e.ManifestHash,
 				ContentHash:  e.ContentHash,
 				LinkTarget:   e.LinkTarget,
@@ -367,6 +368,12 @@ func loadTree(hash string, getObj func(string) (kind string, data []byte, ok boo
 		}
 		t.entries[row.Name] = e
 	}
+	// Preserve the persisted bytes and hash of an unchanged loaded tree. This
+	// keeps legacy tree hashes stable (and avoids re-encoding subtrees that
+	// were never modified) even though new encodes omit the chunks field.
+	t.data = data
+	t.hash = hash
+	t.once.Do(func() {})
 	return t, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"agentfs/pkg/storage"
@@ -44,11 +45,32 @@ type commitObj struct {
 	Generation int64  `json:"generation"`
 }
 
+// readStats counts bytes returned by object reads for diagnostics/tests.
+type readStats struct {
+	total atomic.Int64 // all objects (blobs, meta/manifests, trees, commits)
+	blob  atomic.Int64 // kind=blob objects only
+}
+
 // Manager owns all live workspaces and the underlying object store.
 type Manager struct {
 	store *storage.Store
 	mu    sync.RWMutex
 	ws    map[string]*Workspace
+	reads readStats
+}
+
+// ObjectReadBytes returns the total object bytes fetched through this manager
+// since the last ResetReadStats.
+func (m *Manager) ObjectReadBytes() int64 { return m.reads.total.Load() }
+
+// BlobReadBytes returns the kind=blob bytes fetched through this manager since
+// the last ResetReadStats.
+func (m *Manager) BlobReadBytes() int64 { return m.reads.blob.Load() }
+
+// ResetReadStats zeroes the internal object read counters.
+func (m *Manager) ResetReadStats() {
+	m.reads.total.Store(0)
+	m.reads.blob.Store(0)
 }
 
 // Workspace is one live COW tree. Mutations take mu.Lock, persist blobs,
@@ -153,10 +175,23 @@ func (m *Manager) Store() *storage.Store { return m.store }
 func (m *Manager) getObjectFor(ns, objectNS, hash string) (storage.Object, bool, error) {
 	obj, ok, err := m.store.GetObject(ns, hash)
 	if err != nil || ok {
+		if ok {
+			m.reads.total.Add(int64(len(obj.Data)))
+			if obj.Kind == storage.KindBlob {
+				m.reads.blob.Add(int64(len(obj.Data)))
+			}
+		}
 		return obj, ok, err
 	}
 	if objectNS != "" && objectNS != ns {
-		return m.store.GetObject(objectNS, hash)
+		obj, ok, err = m.store.GetObject(objectNS, hash)
+		if err == nil && ok {
+			m.reads.total.Add(int64(len(obj.Data)))
+			if obj.Kind == storage.KindBlob {
+				m.reads.blob.Add(int64(len(obj.Data)))
+			}
+		}
+		return obj, ok, err
 	}
 	return storage.Object{}, false, nil
 }
@@ -219,10 +254,10 @@ func (m *Manager) CreateWorkspace(id string, readonlyPrefixes []string) (Workspa
 	metaData, _ := json.Marshal(meta)
 
 	err = m.store.WithTx(id, func(tx *storage.Tx) error {
-		if err := tx.PutObject(storage.Object{Hash: treeHash, Kind: storage.KindTree, Data: treeData}); err != nil {
+		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: treeHash, Kind: storage.KindTree, Data: treeData}); err != nil {
 			return err
 		}
-		if err := tx.PutObject(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
+		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
 			return err
 		}
 		if err := tx.PutObject(storage.Object{Hash: storage.MetaHash, Kind: storage.KindMeta, Data: metaData}); err != nil {
@@ -350,7 +385,7 @@ func (m *Manager) CloneWorkspace(srcID, newID string) (WorkspaceInfo, error) {
 	metaData, _ := json.Marshal(meta)
 
 	err := m.store.WithTx(newID, func(tx *storage.Tx) error {
-		if err := tx.PutObject(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
+		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
 			return err
 		}
 		if err := tx.PutObject(storage.Object{Hash: storage.MetaHash, Kind: storage.KindMeta, Data: metaData}); err != nil {
@@ -393,21 +428,43 @@ type pendingObject struct {
 	data []byte
 }
 
-func putTreeObjects(tx *storage.Tx, t *Tree) error {
-	data, hash := t.encode()
-	if err := tx.PutObject(storage.Object{Hash: hash, Kind: storage.KindTree, Data: data}); err != nil {
+// putTreeObjects writes newRoot's directory tree objects using PutObjectIfAbsent.
+// oldRoot is the previous root (may be nil); unchanged subtrees (same effective
+// child tree hash) are skipped so a single-file edit only writes the tree
+// objects along the modified path instead of the whole tree.
+func putTreeObjects(tx *storage.Tx, oldRoot, newRoot *Tree) error {
+	data, hash := newRoot.encode()
+	if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: hash, Kind: storage.KindTree, Data: data}); err != nil {
 		return err
 	}
-	for _, name := range t.sortedNames() {
-		e := t.entries[name]
-		if e.Type == TypeDir {
-			if e.Dir == nil {
-				if err := putTreeObjects(tx, newTree()); err != nil {
-					return err
+	for _, name := range newRoot.sortedNames() {
+		e := newRoot.entries[name]
+		if e.Type != TypeDir {
+			continue
+		}
+		newChild := e.Dir
+		if newChild == nil {
+			newChild = newTree()
+		}
+		var oldChild *Tree
+		if oldRoot != nil {
+			if oe, ok := oldRoot.entries[name]; ok && oe.Type == TypeDir {
+				oldChild = oe.Dir
+				if oldChild == nil {
+					oldChild = newTree()
 				}
-			} else if err := putTreeObjects(tx, e.Dir); err != nil {
-				return err
 			}
+		}
+		newHash := newChild.Hash()
+		oldHash := ""
+		if oldChild != nil {
+			oldHash = oldChild.Hash()
+		}
+		if oldHash == newHash {
+			continue
+		}
+		if err := putTreeObjects(tx, oldChild, newChild); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -436,14 +493,14 @@ func (w *Workspace) commitLocked(newRoot *Tree, pending []pendingObject) error {
 
 	err := w.m.store.WithTx(w.id, func(tx *storage.Tx) error {
 		for _, p := range pending {
-			if err := tx.PutObject(storage.Object{Hash: p.hash, Kind: p.kind, Data: p.data}); err != nil {
+			if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: p.hash, Kind: p.kind, Data: p.data}); err != nil {
 				return err
 			}
 		}
-		if err := putTreeObjects(tx, newRoot); err != nil {
+		if err := putTreeObjects(tx, w.root, newRoot); err != nil {
 			return err
 		}
-		if err := tx.PutObject(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
+		if _, err := tx.PutObjectIfAbsent(storage.Object{Hash: commitHash, Kind: storage.KindCommit, Data: commitData}); err != nil {
 			return err
 		}
 		if err := tx.PutObject(storage.Object{Hash: storage.MetaHash, Kind: storage.KindMeta, Data: metaData}); err != nil {

@@ -176,6 +176,45 @@ func TestConcurrentBranchCASOnlyOneWinner(t *testing.T) {
 	}
 }
 
+func TestPutObjectIfAbsentAndUpsert(t *testing.T) {
+	s, _ := openTestStore(t)
+	err := s.WithTx("w1", func(tx *Tx) error {
+		inserted, err := tx.PutObjectIfAbsent(Object{Hash: "b1", Kind: KindBlob, Data: []byte("first")})
+		if err != nil || !inserted {
+			return errors.New("first PutObjectIfAbsent should insert")
+		}
+		inserted, err = tx.PutObjectIfAbsent(Object{Hash: "b1", Kind: KindBlob, Data: []byte("second")})
+		if err != nil || inserted {
+			return errors.New("duplicate PutObjectIfAbsent should skip")
+		}
+		// PutObject keeps upsert semantics for the fixed workspace meta key.
+		if err := tx.PutObject(Object{Hash: MetaHash, Kind: KindMeta, Data: []byte("m1")}); err != nil {
+			return err
+		}
+		if err := tx.PutObject(Object{Hash: MetaHash, Kind: KindMeta, Data: []byte("m2")}); err != nil {
+			return err
+		}
+		if _, err := tx.PutObjectIfAbsent(Object{Hash: "", Kind: KindBlob}); err == nil {
+			return errors.New("empty hash should fail")
+		}
+		if _, err := tx.PutObjectIfAbsent(Object{Hash: "x", Kind: ""}); err == nil {
+			return errors.New("empty kind should fail")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WithTx: %v", err)
+	}
+	obj, ok, err := s.GetObject("w1", "b1")
+	if err != nil || !ok || string(obj.Data) != "first" {
+		t.Fatalf("b1 = %+v ok=%v err=%v, want original data", obj, ok, err)
+	}
+	meta, ok, err := s.GetObject("w1", MetaHash)
+	if err != nil || !ok || string(meta.Data) != "m2" {
+		t.Fatalf("meta = %+v ok=%v err=%v, want upserted data", meta, ok, err)
+	}
+}
+
 func TestValidation(t *testing.T) {
 	s, _ := openTestStore(t)
 	if err := s.PutObject("", Object{Hash: "h", Kind: KindBlob}); err == nil {

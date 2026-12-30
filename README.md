@@ -60,7 +60,7 @@ Base URL defaults to `http://127.0.0.1:8790`. Errors are JSON
 | 3 | `GET /v1/workspaces/{id}` | workspace record or 404 `workspace_not_found` |
 | 4 | `DELETE /v1/workspaces/{id}` | `{"deleted":true}` or 404 |
 | 5 | `POST /v1/workspaces/{id}/clone` | body `{"id"}`; 200 `{"id","generation":1}`; O(1) COW, copies `readonly_prefixes`, independent afterwards |
-| 6 | `GET /v1/workspaces/{id}/read?path=` | raw bytes; headers `ETag`, `X-Mode`, `X-Mtime`; dir 400 `is_dir`; missing 404 `not_found` |
+| 6 | `GET /v1/workspaces/{id}/read?path=` | raw bytes; headers `ETag`, `X-Mode`, `X-Mtime`, `Accept-Ranges: bytes`; supports `Range: bytes=start-end` / `bytes=start-` -> 206 + `Content-Range`, 416 `range_not_satisfiable` (`Content-Range: bytes */size`), 400 `invalid_range`; dir 400 `is_dir`; missing 404 `not_found` |
 | 7 | `PUT /v1/workspaces/{id}/file?path=` | raw body (limit 64 MB), `If-Match`/`If-None-Match`/`X-Mode`; 200 `{"path","bytes","etag","generation"}` + `ETag` header |
 | 8 | `GET /v1/workspaces/{id}/list?path=` | direct children `{"entries":[{path,name,type,size,mode,mtime}]}` sorted by path |
 | 9 | `GET /v1/workspaces/{id}/tree?path=` | recursive descendants sorted by path |
@@ -82,8 +82,23 @@ Details:
   with `current_etag`/`ETag` only when the target already exists.
 - Overwrites without `X-Mode` preserve the existing mode; new files default to
   0644 and auto-created parent directories to 0755.
-- Files up to 4 MiB are stored as one blob; larger files are split into fixed
-  4 MiB chunks plus a manifest object. Content hashes are verified on read.
+- Files of at most 256 KiB (including empty files) are stored as one blob.
+  Larger files are split with a gear-hash content-defined chunking scheme
+  (minimum 16 KiB, average 64 KiB, maximum 256 KiB) and referenced by a
+  `version: 2` JSON manifest object (`{"version":2,"size","sha256","chunks":[{"hash","size"}]}`).
+  Inserting bytes near the start of a large file only changes the chunks
+  around the edit; unchanged chunks deduplicate in the content-addressed store.
+  Content hashes are verified on read.
+- Legacy data remains readable: v1 manifests without a `version` field (fixed
+  4 MiB chunks) and old tree entries with an inline `chunks` array are decoded
+  on read; new tree JSON never embeds chunk lists. Range reads fetch only the
+  chunks intersecting the requested interval and verify each fetched chunk
+  without reassembling or re-hashing the whole file.
+- Immutable objects (blobs, trees, manifests, commits) are inserted with
+  `INSERT ... ON CONFLICT DO NOTHING`; only the fixed `__workspace__` metadata
+  key is upserted. Tree commits write only directory nodes whose effective hash
+  changed, so editing one deep file writes O(path depth) tree objects instead
+  of rewriting every directory in the workspace.
 - Every successful mutation is one SQLite transaction (objects + trees +
   commit + workspace meta + branch CAS) and increments `generation` by one.
 
@@ -140,8 +155,10 @@ Ports: `smoke.sh` uses `AGENTFS_SMOKE_PORT` (default 18791); `run-demo.sh` and
 
 Implemented: workspace lifecycle, O(1) COW clone, files/dirs/symlinks,
 readonly prefixes, state document with ETag CAS and RFC 7396 merge patch,
-chunked large files, restart recovery from branch head + commit chain + meta,
-Linux FUSE mount, daemon CLI, concurrency and crash-recovery tests.
+CDC chunked large files with manifest v2 and legacy v1/inline read
+compatibility, partial Range reads (core/HTTP/FUSE), restart recovery from
+branch head + commit chain + meta, Linux FUSE mount, daemon CLI, concurrency
+and crash-recovery tests.
 
 Intentionally not implemented tonight (per task scope):
 

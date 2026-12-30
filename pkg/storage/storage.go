@@ -207,6 +207,32 @@ func (tx *Tx) PutObject(obj Object) error {
 	return nil
 }
 
+// PutObjectIfAbsent inserts an object only when (ns, hash) does not exist yet.
+// It returns true when a new row was inserted and false when an existing row
+// was left untouched. Content-addressed immutable objects (blobs, trees,
+// manifests, commits) use this to avoid rewriting unchanged rows.
+func (tx *Tx) PutObjectIfAbsent(obj Object) (bool, error) {
+	if err := validateObject(obj); err != nil {
+		return false, err
+	}
+	if obj.Data == nil {
+		obj.Data = []byte{}
+	}
+	res, err := tx.tx.Exec(
+		`INSERT INTO objects (ns, hash, kind, data) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(ns, hash) DO NOTHING`,
+		tx.ns, obj.Hash, obj.Kind, obj.Data,
+	)
+	if err != nil {
+		return false, fmt.Errorf("storage: put object if absent %s/%s: %w", tx.ns, obj.Hash, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: put object if absent rows %s/%s: %w", tx.ns, obj.Hash, err)
+	}
+	return n > 0, nil
+}
+
 // GetBranch reads a branch head in the transaction's namespace.
 func (tx *Tx) GetBranch(name string) (string, bool, error) {
 	var head string

@@ -233,18 +233,128 @@ func (s *Server) cloneWorkspace(w http.ResponseWriter, r *http.Request, id strin
 	writeJSON(w, http.StatusOK, map[string]any{"id": info.ID, "generation": info.Generation})
 }
 
+// parseRangeNumber parses a non-empty decimal digit string into an int64.
+func parseRangeNumber(s string) (int64, error) {
+	if s == "" {
+		return 0, errors.New("empty number")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, errors.New("not a decimal number")
+		}
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// parseRangeHeader parses a single-range "bytes=start-end" or "bytes=start-"
+// header. Suffix ranges, multi-range headers and non-bytes units are rejected.
+func parseRangeHeader(v string) (start, end int64, hasEnd bool, err error) {
+	v = strings.TrimSpace(v)
+	if !strings.HasPrefix(v, "bytes=") {
+		return 0, 0, false, errors.New("range unit must be bytes")
+	}
+	spec := strings.TrimPrefix(v, "bytes=")
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false, errors.New("invalid range spec")
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 {
+		return 0, 0, false, errors.New("range missing '-'")
+	}
+	startStr := spec[:dash]
+	endStr := spec[dash+1:]
+	if strings.ContainsRune(endStr, '-') {
+		return 0, 0, false, errors.New("invalid range spec")
+	}
+	start, err = parseRangeNumber(startStr)
+	if err != nil {
+		return 0, 0, false, errors.New("invalid range start")
+	}
+	if endStr == "" {
+		return start, 0, false, nil
+	}
+	end, err = parseRangeNumber(endStr)
+	if err != nil {
+		return 0, 0, false, errors.New("invalid range end")
+	}
+	return start, end, true, nil
+}
+
+func writeRangeNotSatisfiable(w http.ResponseWriter, size int64) {
+	w.Header().Set("Content-Range", "bytes */"+strconv.FormatInt(size, 10))
+	writeJSON(w, http.StatusRequestedRangeNotSatisfiable, map[string]any{
+		"error": "range not satisfiable",
+		"code":  "range_not_satisfiable",
+	})
+}
+
+func writeInvalidRange(w http.ResponseWriter, msg string) {
+	writeJSON(w, http.StatusBadRequest, map[string]any{
+		"error": msg,
+		"code":  "invalid_range",
+	})
+}
+
 func (s *Server) readFile(w http.ResponseWriter, r *http.Request, id string) {
 	rel := r.URL.Query().Get("path")
-	data, meta, err := s.mgr.Read(id, rel)
+	rangeHeader := r.Header.Get("Range")
+	if rangeHeader == "" {
+		data, meta, err := s.mgr.Read(id, rel)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("ETag", meta.ETag)
+		w.Header().Set("X-Mode", meta.Mode)
+		w.Header().Set("X-Mtime", strconv.FormatInt(meta.Mtime, 10))
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+		return
+	}
+	start, end, hasEnd, err := parseRangeHeader(rangeHeader)
+	if err != nil {
+		writeInvalidRange(w, err.Error())
+		return
+	}
+	if hasEnd && end < start {
+		_, meta, err := s.mgr.ReadRange(id, rel, 0, 0)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeRangeNotSatisfiable(w, meta.Size)
+		return
+	}
+	length := int64(1 << 62)
+	if hasEnd {
+		if end-start < int64(1<<62) {
+			length = end - start + 1
+		}
+	}
+	data, meta, err := s.mgr.ReadRange(id, rel, start, length)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	if start >= meta.Size {
+		writeRangeNotSatisfiable(w, meta.Size)
+		return
+	}
+	endInclusive := start + int64(len(data)) - 1
 	w.Header().Set("ETag", meta.ETag)
 	w.Header().Set("X-Mode", meta.Mode)
 	w.Header().Set("X-Mtime", strconv.FormatInt(meta.Mtime, 10))
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Range", "bytes "+strconv.FormatInt(start, 10)+"-"+strconv.FormatInt(endInclusive, 10)+"/"+strconv.FormatInt(meta.Size, 10))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(http.StatusPartialContent)
 	_, _ = w.Write(data)
 }
 

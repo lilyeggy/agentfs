@@ -99,17 +99,17 @@ type agentNode struct {
 
 // Compile-time interface checks.
 var (
-	_ fs.NodeLookuper  = (*agentNode)(nil)
-	_ fs.NodeReaddirer = (*agentNode)(nil)
-	_ fs.NodeGetattrer = (*agentNode)(nil)
-	_ fs.NodeSetattrer = (*agentNode)(nil)
-	_ fs.NodeOpener    = (*agentNode)(nil)
-	_ fs.NodeCreater   = (*agentNode)(nil)
-	_ fs.NodeMkdirer   = (*agentNode)(nil)
-	_ fs.NodeUnlinker  = (*agentNode)(nil)
-	_ fs.NodeRmdirer   = (*agentNode)(nil)
-	_ fs.NodeRenamer   = (*agentNode)(nil)
-	_ fs.NodeSymlinker = (*agentNode)(nil)
+	_ fs.NodeLookuper   = (*agentNode)(nil)
+	_ fs.NodeReaddirer  = (*agentNode)(nil)
+	_ fs.NodeGetattrer  = (*agentNode)(nil)
+	_ fs.NodeSetattrer  = (*agentNode)(nil)
+	_ fs.NodeOpener     = (*agentNode)(nil)
+	_ fs.NodeCreater    = (*agentNode)(nil)
+	_ fs.NodeMkdirer    = (*agentNode)(nil)
+	_ fs.NodeUnlinker   = (*agentNode)(nil)
+	_ fs.NodeRmdirer    = (*agentNode)(nil)
+	_ fs.NodeRenamer    = (*agentNode)(nil)
+	_ fs.NodeSymlinker  = (*agentNode)(nil)
 	_ fs.NodeReadlinker = (*agentNode)(nil)
 )
 
@@ -664,10 +664,10 @@ type fileHandle struct {
 }
 
 var (
-	_ fs.FileReader  = (*fileHandle)(nil)
-	_ fs.FileWriter  = (*fileHandle)(nil)
-	_ fs.FileFlusher = (*fileHandle)(nil)
-	_ fs.FileFsyncer = (*fileHandle)(nil)
+	_ fs.FileReader   = (*fileHandle)(nil)
+	_ fs.FileWriter   = (*fileHandle)(nil)
+	_ fs.FileFlusher  = (*fileHandle)(nil)
+	_ fs.FileFsyncer  = (*fileHandle)(nil)
 	_ fs.FileReleaser = (*fileHandle)(nil)
 )
 
@@ -715,14 +715,11 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 	if e != 0 {
 		return nil, e
 	}
-	data, _, err := h.a.mgr.Read(wsID, rel)
+	data, _, err := h.a.mgr.ReadRange(wsID, rel, off, int64(len(dest)))
 	if err != nil {
 		return nil, errnoOf(err)
 	}
-	if off >= int64(len(data)) {
-		return fuse.ReadResultData(nil), 0
-	}
-	n := copy(dest, data[off:])
+	n := copy(dest, data)
 	return fuse.ReadResultData(dest[:n]), 0
 }
 

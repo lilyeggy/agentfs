@@ -144,7 +144,6 @@ func (w *Workspace) writeStateLocked(data []byte) ([]byte, string, error) {
 		Mtime:        now,
 		Size:         info.Size,
 		BlobHash:     info.BlobHash,
-		Chunks:       info.Chunks,
 		ManifestHash: info.ManifestHash,
 		ContentHash:  info.ContentHash,
 	}

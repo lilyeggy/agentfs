@@ -156,7 +156,7 @@ func TestWorkspaceLifecycleFilesAndMode(t *testing.T) {
 	}
 	_, err = m.Write("w1", "", []byte("x"), WriteOptions{})
 	wantErr(t, err, 400, "invalid_path")
-	_, _, err = m.Read("w1", "a", )
+	_, _, err = m.Read("w1", "a")
 	wantErr(t, err, 400, "is_dir")
 	_, _, err = m.Read("w1", "nope")
 	wantErr(t, err, 404, "not_found")
@@ -488,8 +488,8 @@ func TestLargeFileChunkingAndSetAttr(t *testing.T) {
 	if _, err := m.CreateWorkspace("w1", nil); err != nil {
 		t.Fatal(err)
 	}
-	// Exactly 4MB stays a single blob.
-	exact := bytes.Repeat([]byte("a"), ChunkSize)
+	// Exactly SmallFileThreshold (256KiB) stays a single blob.
+	exact := bytes.Repeat([]byte("a"), SmallFileThreshold)
 	if _, err := m.Write("w1", "exact.bin", exact, WriteOptions{}); err != nil {
 		t.Fatal(err)
 	}
@@ -497,11 +497,11 @@ func TestLargeFileChunkingAndSetAttr(t *testing.T) {
 	w.mu.RLock()
 	_, e, err := resolvePath(w.root, "exact.bin", true)
 	w.mu.RUnlock()
-	if err != nil || e == nil || e.BlobHash == "" || len(e.Chunks) != 0 {
-		t.Fatalf("4MB file entry = %+v err=%v", e, err)
+	if err != nil || e == nil || e.BlobHash == "" || e.ManifestHash != "" || len(e.Chunks) != 0 {
+		t.Fatalf("256KiB file entry = %+v err=%v", e, err)
 	}
-	// >4MB is chunked with a manifest.
-	big := make([]byte, ChunkSize*2+12345)
+	// >256KiB uses CDC chunks plus a manifest v2 object (no inline chunks).
+	big := make([]byte, SmallFileThreshold*2+12345)
 	for i := range big {
 		big[i] = byte(i * 31)
 	}
@@ -516,21 +516,28 @@ func TestLargeFileChunkingAndSetAttr(t *testing.T) {
 	w.mu.RLock()
 	_, e, err = resolvePath(w.root, "dir/big.bin", true)
 	w.mu.RUnlock()
-	if err != nil || e == nil || len(e.Chunks) != 3 || e.BlobHash != "" || e.ManifestHash == "" {
+	if err != nil || e == nil || len(e.Chunks) != 0 || e.BlobHash != "" || e.ManifestHash == "" {
 		t.Fatalf("big entry = %+v err=%v", e, err)
 	}
 	got, meta, err := m.Read("w1", "dir/big.bin")
 	if err != nil || !bytes.Equal(got, big) || meta.Size != int64(len(big)) || meta.ETag != res.ETag {
 		t.Fatalf("read big len=%d meta=%+v err=%v", len(got), meta, err)
 	}
-	// Manifest object exists with kind meta.
+	// Manifest object exists with kind meta and v2 structure.
 	obj, ok, err := w.getObject(e.ManifestHash)
 	if err != nil || !ok || obj.Kind != storage.KindMeta {
 		t.Fatalf("manifest object = %+v ok=%v err=%v", obj, ok, err)
 	}
-	var man manifestObj
-	if err := json.Unmarshal(obj.Data, &man); err != nil || man.Size != int64(len(big)) || len(man.Chunks) != 3 || man.SHA256 != res.ETag {
+	var man manifestV2
+	if err := json.Unmarshal(obj.Data, &man); err != nil || man.Version != 2 || man.Size != int64(len(big)) || man.SHA256 != res.ETag {
 		t.Fatalf("manifest = %+v err=%v", man, err)
+	}
+	var chunkSum int64
+	for _, c := range man.Chunks {
+		chunkSum += c.Size
+	}
+	if len(man.Chunks) < 2 || chunkSum != man.Size {
+		t.Fatalf("manifest chunks len=%d sum=%d size=%d", len(man.Chunks), chunkSum, man.Size)
 	}
 
 	// SetAttr: chmod preserves content, truncate preserves mode, mtime settable, grow zero-fills.
