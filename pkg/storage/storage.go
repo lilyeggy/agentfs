@@ -1,0 +1,344 @@
+// Package storage implements the SQLite-backed object and branch store for
+// AgentFS. All SQL lives in this package; the rest of the system only uses the
+// five core operations (WithTx, GetObject, PutObject, GetBranch, CASBranch)
+// plus read-only enumeration helpers needed for restart recovery.
+package storage
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+
+	_ "modernc.org/sqlite"
+)
+
+// Object kinds stored in the objects table.
+const (
+	KindBlob   = "blob"
+	KindTree   = "tree"
+	KindCommit = "commit"
+	KindMeta   = "meta"
+)
+
+// Object is one content-addressed record in the objects table.
+type Object struct {
+	Hash string
+	Kind string
+	Data []byte
+}
+
+// Store wraps the SQLite database. Writes are serialised in-process (SQLite
+// itself only allows one writer), while ns is carried on every transaction so
+// a future sharded backend can route each workspace independently.
+type Store struct {
+	db      *sql.DB
+	path    string
+	writeMu sync.Mutex
+}
+
+// Open opens (or creates) the SQLite database at path, enables WAL and
+// synchronous=FULL, and creates the schema.
+func Open(path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("storage: empty database path")
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("storage: open %s: %w", path, err)
+	}
+	// A single connection keeps PRAGMAs (WAL/FULL) on the one connection that
+	// serves every query and removes SQLITE_BUSY retries between readers and
+	// writers. Write transactions are additionally serialised by writeMu.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	s := &Store{db: db, path: path}
+	if err := s.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) init() error {
+	pragmas := []string{
+		"PRAGMA busy_timeout = 10000",
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA synchronous = FULL",
+	}
+	for _, p := range pragmas {
+		if _, err := s.db.Exec(p); err != nil {
+			return fmt.Errorf("storage: %s: %w", p, err)
+		}
+	}
+	// Verify WAL actually took effect (it can be refused on read-only media).
+	var mode string
+	if err := s.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		return fmt.Errorf("storage: read journal_mode: %w", err)
+	}
+	if mode != "wal" {
+		return fmt.Errorf("storage: journal_mode = %q, want wal", mode)
+	}
+	var syncMode int
+	if err := s.db.QueryRow("PRAGMA synchronous").Scan(&syncMode); err != nil {
+		return fmt.Errorf("storage: read synchronous: %w", err)
+	}
+	if syncMode != 2 { // FULL == 2
+		return fmt.Errorf("storage: synchronous = %d, want 2 (FULL)", syncMode)
+	}
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS objects (
+			ns   TEXT NOT NULL,
+			hash TEXT NOT NULL,
+			kind TEXT NOT NULL,
+			data BLOB NOT NULL,
+			PRIMARY KEY (ns, hash)
+		)`,
+		`CREATE TABLE IF NOT EXISTS branches (
+			ns   TEXT NOT NULL,
+			name TEXT NOT NULL,
+			head TEXT NOT NULL,
+			PRIMARY KEY (ns, name)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_objects_kind ON objects (kind)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			return fmt.Errorf("storage: schema: %w", err)
+		}
+	}
+	return nil
+}
+
+// Close closes the database.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// Path returns the database path this store was opened with.
+func (s *Store) Path() string { return s.path }
+
+// Tx is a transaction bound to one namespace. It is only valid inside the
+// callback passed to WithTx.
+type Tx struct {
+	tx *sql.Tx
+	ns string
+}
+
+func validateObject(obj Object) error {
+	if obj.Hash == "" {
+		return errors.New("storage: object hash is empty")
+	}
+	if obj.Kind == "" {
+		return errors.New("storage: object kind is empty")
+	}
+	return nil
+}
+
+// WithTx runs fn inside one SQLite transaction scoped to ns. Business code
+// must never open a transaction spanning more than one namespace.
+func (s *Store) WithTx(ns string, fn func(tx *Tx) error) error {
+	if ns == "" {
+		return errors.New("storage: empty namespace")
+	}
+	if fn == nil {
+		return errors.New("storage: nil transaction callback")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return fmt.Errorf("storage: begin tx for %s: %w", ns, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := fn(&Tx{tx: tx, ns: ns}); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: commit tx for %s: %w", ns, err)
+	}
+	committed = true
+	return nil
+}
+
+// GetObject reads one object in the transaction's namespace.
+func (tx *Tx) GetObject(hash string) (Object, bool, error) {
+	obj := Object{Hash: hash}
+	err := tx.tx.QueryRow(
+		`SELECT kind, data FROM objects WHERE ns = ? AND hash = ?`, tx.ns, hash,
+	).Scan(&obj.Kind, &obj.Data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Object{}, false, nil
+	}
+	if err != nil {
+		return Object{}, false, fmt.Errorf("storage: get object %s/%s: %w", tx.ns, hash, err)
+	}
+	return obj, true, nil
+}
+
+// PutObject inserts or replaces an object in the transaction's namespace.
+// Content-addressed objects are immutable in practice; the upsert exists so
+// the fixed workspace metadata key can be updated in place.
+func (tx *Tx) PutObject(obj Object) error {
+	if err := validateObject(obj); err != nil {
+		return err
+	}
+	if obj.Data == nil {
+		obj.Data = []byte{}
+	}
+	_, err := tx.tx.Exec(
+		`INSERT INTO objects (ns, hash, kind, data) VALUES (?, ?, ?, ?)
+		 ON CONFLICT(ns, hash) DO UPDATE SET kind = excluded.kind, data = excluded.data`,
+		tx.ns, obj.Hash, obj.Kind, obj.Data,
+	)
+	if err != nil {
+		return fmt.Errorf("storage: put object %s/%s: %w", tx.ns, obj.Hash, err)
+	}
+	return nil
+}
+
+// GetBranch reads a branch head in the transaction's namespace.
+func (tx *Tx) GetBranch(name string) (string, bool, error) {
+	var head string
+	err := tx.tx.QueryRow(
+		`SELECT head FROM branches WHERE ns = ? AND name = ?`, tx.ns, name,
+	).Scan(&head)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("storage: get branch %s/%s: %w", tx.ns, name, err)
+	}
+	return head, true, nil
+}
+
+// CASBranch compare-and-swaps a branch head in the transaction's namespace.
+// oldHead == "" means the branch must not exist yet (create). It returns
+// false when the current head does not match oldHead.
+func (tx *Tx) CASBranch(name, oldHead, newHead string) (bool, error) {
+	if name == "" || newHead == "" {
+		return false, errors.New("storage: branch name and new head must be non-empty")
+	}
+	var (
+		res sql.Result
+		err error
+	)
+	if oldHead == "" {
+		res, err = tx.tx.Exec(
+			`INSERT INTO branches (ns, name, head) VALUES (?, ?, ?)
+			 ON CONFLICT(ns, name) DO NOTHING`,
+			tx.ns, name, newHead,
+		)
+	} else {
+		res, err = tx.tx.Exec(
+			`UPDATE branches SET head = ? WHERE ns = ? AND name = ? AND head = ?`,
+			newHead, tx.ns, name, oldHead,
+		)
+	}
+	if err != nil {
+		return false, fmt.Errorf("storage: cas branch %s/%s: %w", tx.ns, name, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("storage: cas branch rows: %w", err)
+	}
+	return n == 1, nil
+}
+
+// GetObject reads one object from ns using a standalone read query.
+func (s *Store) GetObject(ns, hash string) (Object, bool, error) {
+	if ns == "" {
+		return Object{}, false, errors.New("storage: empty namespace")
+	}
+	obj := Object{Hash: hash}
+	err := s.db.QueryRow(
+		`SELECT kind, data FROM objects WHERE ns = ? AND hash = ?`, ns, hash,
+	).Scan(&obj.Kind, &obj.Data)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Object{}, false, nil
+	}
+	if err != nil {
+		return Object{}, false, fmt.Errorf("storage: get object %s/%s: %w", ns, hash, err)
+	}
+	return obj, true, nil
+}
+
+// PutObject stores one object in ns in its own transaction.
+func (s *Store) PutObject(ns string, obj Object) error {
+	return s.WithTx(ns, func(tx *Tx) error { return tx.PutObject(obj) })
+}
+
+// GetBranch reads a branch head in ns using a standalone read query.
+func (s *Store) GetBranch(ns, name string) (string, bool, error) {
+	if ns == "" {
+		return "", false, errors.New("storage: empty namespace")
+	}
+	var head string
+	err := s.db.QueryRow(
+		`SELECT head FROM branches WHERE ns = ? AND name = ?`, ns, name,
+	).Scan(&head)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("storage: get branch %s/%s: %w", ns, name, err)
+	}
+	return head, true, nil
+}
+
+// CASBranch compare-and-swaps a branch head in ns in its own transaction.
+func (s *Store) CASBranch(ns, name, oldHead, newHead string) (bool, error) {
+	var ok bool
+	err := s.WithTx(ns, func(tx *Tx) error {
+		var err error
+		ok, err = tx.CASBranch(name, oldHead, newHead)
+		return err
+	})
+	return ok, err
+}
+
+// MetaHash is the fixed object key under which workspace metadata is stored.
+const MetaHash = "__workspace__"
+
+// MetaRecord is a workspace metadata object together with its namespace.
+type MetaRecord struct {
+	NS   string
+	Data []byte
+}
+
+// ListWorkspaceMetas returns every workspace metadata object, ordered by
+// namespace (workspace id). It is a read-only recovery helper; metadata
+// objects always live in the workspace's own namespace under MetaHash.
+func (s *Store) ListWorkspaceMetas() ([]MetaRecord, error) {
+	rows, err := s.db.Query(
+		`SELECT ns, data FROM objects
+		 WHERE kind = ? AND hash = ? ORDER BY ns`,
+		KindMeta, MetaHash,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("storage: list workspace metas: %w", err)
+	}
+	defer rows.Close()
+	var out []MetaRecord
+	for rows.Next() {
+		var rec MetaRecord
+		if err := rows.Scan(&rec.NS, &rec.Data); err != nil {
+			return nil, fmt.Errorf("storage: scan workspace meta: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("storage: iterate workspace metas: %w", err)
+	}
+	return out, nil
+}
