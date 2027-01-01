@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -26,6 +27,7 @@ func main() {
 	addr := flag.String("addr", ":8790", "HTTP listen address")
 	dbPath := flag.String("db", "agentfs.db", "SQLite database path (local storage mode)")
 	fuseRoot := flag.String("fuse-root", "/run/agentfs", "FUSE mount root (empty string disables FUSE)")
+	fuseBranchRoot := flag.String("fuse-branch-root", "", "FUSE branch mount root exposing <branch-root>/<wsID>/<url.PathEscape(branch)> (empty string disables branch FUSE)")
 	fuseDebug := flag.Bool("fuse-debug", false, "enable go-fuse debug logging")
 	remoteStorage := flag.String("remote-storage", "", "remote storage base URL (non-empty selects remote mode; no local --db file is created)")
 	leaseBlocking := flag.Bool("lease-blocking", true, "wait boundedly when another owner holds a branch lease (false returns 409 lease_held immediately)")
@@ -59,7 +61,21 @@ func main() {
 		log.Fatalf("agentfsd: load workspaces: %v", err)
 	}
 
-	var fuseSrv *fsfuse.Server
+	if *fuseRoot != "" && *fuseBranchRoot != "" {
+		a, err := filepath.Abs(*fuseRoot)
+		if err != nil {
+			log.Fatalf("agentfsd: resolve --fuse-root: %v", err)
+		}
+		b, err := filepath.Abs(*fuseBranchRoot)
+		if err != nil {
+			log.Fatalf("agentfsd: resolve --fuse-branch-root: %v", err)
+		}
+		if filepath.Clean(a) == filepath.Clean(b) {
+			log.Fatalf("agentfsd: --fuse-root and --fuse-branch-root must differ")
+		}
+	}
+
+	var fuseSrv, fuseBranchSrv *fsfuse.Server
 	if *fuseRoot != "" {
 		srv, err := fsfuse.Mount(mgr, *fuseRoot, *fuseDebug)
 		if err != nil {
@@ -71,11 +87,23 @@ func main() {
 	} else {
 		log.Printf("agentfsd: FUSE disabled by --fuse-root=\"\"")
 	}
+	if *fuseBranchRoot != "" {
+		srv, err := fsfuse.MountBranch(mgr, *fuseBranchRoot, *fuseDebug)
+		if err != nil {
+			log.Printf("agentfsd: branch FUSE disabled (%v)", err)
+		} else {
+			fuseBranchSrv = srv
+			log.Printf("agentfsd: branch FUSE mounted at %s", *fuseBranchRoot)
+		}
+	}
 
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
 		if fuseSrv != nil {
 			_ = fuseSrv.Unmount()
+		}
+		if fuseBranchSrv != nil {
+			_ = fuseBranchSrv.Unmount()
 		}
 		_ = mgr.Close()
 		log.Fatalf("agentfsd: listen %s: %v", *addr, err)
@@ -115,6 +143,11 @@ func main() {
 	if fuseSrv != nil {
 		if err := fuseSrv.Unmount(); err != nil {
 			log.Printf("agentfsd: FUSE unmount: %v", err)
+		}
+	}
+	if fuseBranchSrv != nil {
+		if err := fuseBranchSrv.Unmount(); err != nil {
+			log.Printf("agentfsd: branch FUSE unmount: %v", err)
 		}
 	}
 	if err := mgr.Close(); err != nil {

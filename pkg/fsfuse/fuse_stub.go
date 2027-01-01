@@ -22,6 +22,11 @@ func Mount(mgr *core.Manager, mountpoint string, debug bool) (*Server, error) {
 	return nil, ErrUnsupported
 }
 
+// MountBranch always fails with ErrUnsupported on non-Linux platforms.
+func MountBranch(mgr *core.Manager, mountpoint string, debug bool) (*Server, error) {
+	return nil, ErrUnsupported
+}
+
 // Unmount returns ErrUnsupported.
 func (s *Server) Unmount() error { return ErrUnsupported }
 

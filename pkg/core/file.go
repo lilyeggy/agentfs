@@ -513,14 +513,10 @@ func checkFileConditions(exists bool, curETag, ifMatch, ifNoneMatch string) erro
 	return nil
 }
 
-// CheckWriteAccess reports whether rel (after virtual symlink resolution) is
-// writable under the workspace's readonly_prefixes on the main branch. FUSE
-// uses it on Open to return EROFS before creating a writable handle.
-func (m *Manager) CheckWriteAccess(id, rel string) error {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return err
-	}
+// checkWriteAccessLocked is the shared body of Manager.CheckWriteAccess and
+// Branch.CheckWriteAccess. Callers resolve w (and hold no lock on entry); this
+// helper takes the workspace read lock while looking up branchName's root.
+func checkWriteAccess(w *Workspace, branchName, rel string) error {
 	p, err := NormPath(rel)
 	if err != nil {
 		return err
@@ -532,7 +528,7 @@ func (m *Manager) CheckWriteAccess(id, rel string) error {
 		return errReadonly("path is under a read-only prefix: %s", p)
 	}
 	w.mu.RLock()
-	bs, err := w.branchLocked(BranchMain)
+	bs, err := w.branchLocked(branchName)
 	if err != nil {
 		w.mu.RUnlock()
 		return err
@@ -547,6 +543,25 @@ func (m *Manager) CheckWriteAccess(id, rel string) error {
 		return errReadonly("path is under a read-only prefix: %s", canonical)
 	}
 	return nil
+}
+
+// CheckWriteAccess reports whether rel (after virtual symlink resolution) is
+// writable under the workspace's readonly_prefixes on the main branch. FUSE
+// uses it on Open to return EROFS before creating a writable handle.
+func (m *Manager) CheckWriteAccess(id, rel string) error {
+	w, err := m.lookupWorkspace(id)
+	if err != nil {
+		return err
+	}
+	return checkWriteAccess(w, BranchMain, rel)
+}
+
+// CheckWriteAccess reports whether rel (after virtual symlink resolution) is
+// writable under the workspace's readonly_prefixes on branch b. The check uses
+// b's own tree for symlink resolution and returns branch_not_found if b was
+// deleted.
+func (b *Branch) CheckWriteAccess(rel string) error {
+	return checkWriteAccess(b.w, b.name, rel)
 }
 
 // lookupFileEntry resolves rel to a regular file on branch b under the
@@ -1211,13 +1226,10 @@ func (b *Branch) Readlink(rel string) (string, error) {
 	return e.LinkTarget, nil
 }
 
-// ContainedLinkTarget returns the target of the symlink at rel on the main
-// branch rewritten as a workspace-contained relative path. FUSE uses this.
-func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
-	w, err := m.lookupWorkspace(id)
-	if err != nil {
-		return "", err
-	}
+// containedLinkTarget is the shared body of Manager.ContainedLinkTarget and
+// Branch.ContainedLinkTarget. It resolves branchName's root under the workspace
+// read lock before rewriting the symlink target.
+func containedLinkTarget(w *Workspace, branchName, rel string) (string, error) {
 	p, err := NormPath(rel)
 	if err != nil {
 		return "", err
@@ -1226,7 +1238,7 @@ func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
 		return "", errInvalidPath("path is required")
 	}
 	w.mu.RLock()
-	bs, err := w.branchLocked(BranchMain)
+	bs, err := w.branchLocked(branchName)
 	if err != nil {
 		w.mu.RUnlock()
 		return "", err
@@ -1262,6 +1274,22 @@ func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
 		return ".", nil
 	}
 	return strings.Join(out, "/"), nil
+}
+
+// ContainedLinkTarget returns the target of the symlink at rel on the main
+// branch rewritten as a workspace-contained relative path. FUSE uses this.
+func (m *Manager) ContainedLinkTarget(id, rel string) (string, error) {
+	w, err := m.lookupWorkspace(id)
+	if err != nil {
+		return "", err
+	}
+	return containedLinkTarget(w, BranchMain, rel)
+}
+
+// ContainedLinkTarget returns the target of the symlink at rel on branch b
+// rewritten as a workspace-contained relative path. FUSE uses this.
+func (b *Branch) ContainedLinkTarget(rel string) (string, error) {
+	return containedLinkTarget(b.w, b.name, rel)
 }
 
 // SetAttr applies chmod/truncate/utimes on branch b in a single COW commit.

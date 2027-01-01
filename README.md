@@ -41,6 +41,7 @@ Flags:
 | `--addr` | `:8790` | HTTP listen address |
 | `--db` | `agentfs.db` | SQLite database path in local mode (relative to the working directory); `-wal`/`-shm` sidecars appear next to it. Ignored in remote mode |
 | `--fuse-root` | `/run/agentfs` | global FUSE mountpoint; pass `--fuse-root=""` to disable FUSE entirely |
+| `--fuse-branch-root` | `""` | opt-in FUSE mountpoint exposing all branches as `<branch-root>/<wsID>/<url.PathEscape(branch)>`; pass `--fuse-root=""` to mount only this |
 | `--fuse-debug` | `false` | verbose go-fuse debug logging |
 | `--remote-storage` | `""` | non-empty selects remote storage mode with this base URL (for example `http://127.0.0.1:8791`); no local `--db` file is opened or created |
 | `--lease-blocking` | `true` | wait boundedly for another owner's unexpired branch lease; `false` returns 409 `lease_held` immediately |
@@ -186,8 +187,34 @@ directory (workspace dirs appear/disappear dynamically). It is mounted with
   relative target computed from the virtual resolution (absolute targets
   restart at the workspace root and `..` clamps at the root), so the kernel
   cannot follow a link outside the workspace subtree.
-- Non-Linux builds compile a stub whose `Mount` returns an explicit
-  "FUSE is not supported on this platform" error.
+- Non-Linux builds compile a stub whose `Mount` and `MountBranch` return an
+  explicit "FUSE is not supported on this platform" error.
+
+### Branch FUSE mount
+
+`--fuse-branch-root` enables a second, independent mount (FsName/Name
+`agentfs-branches`) that exposes every branch of every workspace at
+`<branch-root>/<wsID>/<url.PathEscape(branch)>`. For example `main` appears as
+`main` and `feature/login` appears as `feature%2Flogin`. FUSE `Lookup` resolves
+one path component at a time, while `ValidBranchName` allows `/`; `url.PathEscape`
+maps valid branch names (charset `[a-zA-Z0-9._/-]`, no `%`) bijectively onto
+single FUSE name components, escaping only `/` as `%2F`.
+
+Workspace directories and branch directories appear/disappear dynamically with
+the HTTP API (`GET /v1/workspaces`, `GET /v1/workspaces/{id}/branches`). Branch
+root contents are live `*core.Branch` views sharing the same `core.Manager` as
+`?branch=` HTTP requests, so reads and writes are immediately visible across
+both faces. `readonly_prefixes` (`.agent` -> `EROFS`) and symlink containment
+(`ContainedLinkTarget`) apply independently to each branch.
+
+The mount root and `<wsID>` containers, as well as each branch root directory
+itself, are not writable as virtual objects: `mkdir`/`rmdir`/`unlink`/`chmod`
+on them return `EPERM`, and `Open` returns `EISDIR`. Creating/deleting branches
+is done only through `/v1/workspaces/{id}/branches`. Files, directories and
+symlinks *inside* a branch root behave normally; `rename` within one branch
+works, while `rename` across branches or across workspaces returns `EXDEV`.
+`--fuse-root` and `--fuse-branch-root` must point to different directories;
+either mount failure is non-fatal.
 
 ## Testing
 
@@ -441,8 +468,7 @@ Intentionally not implemented tonight (per task scope):
   workspace ID (object namespace); clones share immutable source objects via a
   read fallback to the source object namespace.
 - **Cross-workspace merge, cherry-pick/rebase and inode-level rename
-  tracking**: branches and merges exist only inside one workspace; FUSE
-  continues to expose `main` only. Snapshot/restore is modeled as read-only
+  tracking**: branches and merges exist only inside one workspace. Snapshot/restore is modeled as read-only
   branch refs plus `ForkBranch`, not separate endpoints.
 - **Hard links, xattrs, locks, file owners**: not part of the v0 contract;
   attributes report uid/gid 0 and xattrs are disabled in FUSE.
@@ -463,5 +489,5 @@ Intentionally not implemented tonight (per task scope):
   `json.Marshal` of `map[string]any` (sorted keys).
 - Symlink `readlink` through FUSE is rewritten to a contained relative target
   (the stored target remains verbatim in the virtual tree and core `Readlink`).
-- `--fuse-root` mount failure is non-fatal so HTTP-only environments can still
-  run the daemon.
+- `--fuse-root` and `--fuse-branch-root` mount failures are non-fatal so
+  HTTP-only environments can still run the daemon.

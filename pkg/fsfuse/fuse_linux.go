@@ -1,8 +1,10 @@
 //go:build linux
 
 // Package fsfuse exposes every AgentFS workspace as a top-level directory of
-// one global FUSE mount. Workspace directories appear and disappear as the
-// HTTP API creates/deletes them; there is no per-workspace mount/unmount.
+// one global FUSE mount, and optionally every branch of every workspace via a
+// second independent mount. Workspace and branch directories appear and
+// disappear as the HTTP API creates/deletes them; there is no per-workspace or
+// per-branch mount/unmount.
 package fsfuse
 
 import (
@@ -11,6 +13,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -31,8 +34,21 @@ type Server struct {
 
 // Mount mounts the global AgentFS root at mountpoint with AllowOther=true and
 // zero attribute/entry/negative cache timeouts so changes written through the
-// HTTP API are immediately visible to every FUSE client.
+// HTTP API are immediately visible to every FUSE client. Each workspace's main
+// branch is exposed as <mountpoint>/<wsID>.
 func Mount(mgr *core.Manager, mountpoint string, debug bool) (*Server, error) {
+	return mount(mgr, mountpoint, debug, false)
+}
+
+// MountBranch mounts an independent view of every branch of every workspace at
+// <mountpoint>/<wsID>/<url.PathEscape(branch)>. It shares the same options and
+// live core.Branch views as Mount, but uses a distinct FsName/Name so the two
+// mounts can be told apart in /proc/mounts.
+func MountBranch(mgr *core.Manager, mountpoint string, debug bool) (*Server, error) {
+	return mount(mgr, mountpoint, debug, true)
+}
+
+func mount(mgr *core.Manager, mountpoint string, debug, branches bool) (*Server, error) {
 	if mgr == nil {
 		return nil, errors.New("fsfuse: nil manager")
 	}
@@ -43,13 +59,17 @@ func Mount(mgr *core.Manager, mountpoint string, debug bool) (*Server, error) {
 		return nil, fmt.Errorf("fsfuse: mkdir mountpoint: %w", err)
 	}
 	zero := time.Duration(0)
-	a := &agentFS{mgr: mgr, mountedAt: time.Now().Unix()}
+	name := "agentfs"
+	if branches {
+		name = "agentfs-branches"
+	}
+	a := &agentFS{mgr: mgr, mountedAt: time.Now().Unix(), branches: branches}
 	root := &agentNode{a: a}
 	opts := &fs.Options{
 		MountOptions: fuse.MountOptions{
 			AllowOther:    true,
-			FsName:        "agentfs",
-			Name:          "agentfs",
+			FsName:        name,
+			Name:          name,
 			Debug:         debug,
 			DisableXAttrs: true,
 		},
@@ -90,6 +110,7 @@ func (s *Server) Mountpoint() string {
 type agentFS struct {
 	mgr       *core.Manager
 	mountedAt int64
+	branches  bool
 }
 
 type agentNode struct {
@@ -159,8 +180,10 @@ func errnoOf(err error) syscall.Errno {
 		switch ce.Code {
 		case "workspace_not_found", "workspace_exists", "invalid_workspace_id":
 			return syscall.ENOENT
-		case "not_found":
+		case "branch_not_found", "not_found":
 			return syscall.ENOENT
+		case "invalid_branch_name":
+			return syscall.EINVAL
 		case "is_dir":
 			return syscall.EISDIR
 		case "not_a_dir":
@@ -195,22 +218,95 @@ func (n *agentNode) rel() string {
 	return n.Path(n.Root())
 }
 
-// splitPath splits a node path "w1/a/b" into workspace id and relative path.
-// The mount root (""), orphaned inodes and paths without a workspace id are
-// rejected.
-func splitPath(p string) (wsID, rel string, ok bool) {
-	if p == "" || strings.HasPrefix(p, ".go-fuse.") {
-		return "", "", false
+type nodeKind int
+
+const (
+	kindMountRoot  nodeKind = iota // ""
+	kindBranchList                 // <wsID> in branch mode: virtual branch directory
+	kindTree                       // a live core.Branch tree view
+)
+
+type resolvedPath struct {
+	kind       nodeKind
+	wsID       string
+	branchName string
+	rel        string // relative to the branch root when kind == kindTree
+}
+
+// resolveNodePath parses a node path into a virtual container or a branch tree
+// view. In main mode <wsID>/... maps to the main branch; in branch mode
+// <wsID>/<url.PathEscape(branch)>/... maps to the named branch. Orphaned inodes
+// and paths without a valid workspace/branch component are rejected.
+func (a *agentFS) resolveNodePath(p string) (resolvedPath, bool) {
+	if p == "" {
+		return resolvedPath{kind: kindMountRoot}, true
 	}
+	if strings.HasPrefix(p, ".go-fuse.") {
+		return resolvedPath{}, false
+	}
+	var wsID, rest string
 	if i := strings.IndexByte(p, '/'); i >= 0 {
-		wsID, rel = p[:i], p[i+1:]
+		wsID, rest = p[:i], p[i+1:]
 	} else {
 		wsID = p
 	}
 	if !core.ValidWorkspaceID(wsID) {
-		return "", "", false
+		return resolvedPath{}, false
 	}
-	return wsID, rel, true
+	if !a.branches {
+		return resolvedPath{kind: kindTree, wsID: wsID, branchName: core.BranchMain, rel: rest}, true
+	}
+	if rest == "" {
+		return resolvedPath{kind: kindBranchList, wsID: wsID}, true
+	}
+	var escapedBranch, rel string
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		escapedBranch, rel = rest[:i], rest[i+1:]
+	} else {
+		escapedBranch = rest
+	}
+	branchName, err := url.PathUnescape(escapedBranch)
+	if err != nil || !core.ValidBranchName(branchName) {
+		return resolvedPath{}, false
+	}
+	return resolvedPath{kind: kindTree, wsID: wsID, branchName: branchName, rel: rel}, true
+}
+
+// dirPath returns the canonical path used for stable inode numbers. Branch mode
+// encodes branch names with url.PathEscape so every component is a single FUSE
+// name; main mode keeps the original <wsID>/<rel> paths.
+func (a *agentFS) dirPath(rp resolvedPath) string {
+	switch rp.kind {
+	case kindMountRoot:
+		return ""
+	case kindBranchList:
+		return rp.wsID
+	default:
+		base := rp.wsID
+		if a.branches {
+			base += "/" + url.PathEscape(rp.branchName)
+		}
+		if rp.rel == "" {
+			return base
+		}
+		return base + "/" + rp.rel
+	}
+}
+
+func (a *agentFS) childPath(rp resolvedPath, name string) string {
+	dir := a.dirPath(rp)
+	if dir == "" {
+		return name
+	}
+	return dir + "/" + name
+}
+
+func (a *agentFS) treeBranch(rp resolvedPath) (*core.Branch, syscall.Errno) {
+	br, err := a.mgr.Branch(rp.wsID, rp.branchName)
+	if err != nil {
+		return nil, errnoOf(err)
+	}
+	return br, 0
 }
 
 func (a *agentFS) rootInfo() core.EntryInfo {
@@ -223,15 +319,24 @@ func (a *agentFS) rootInfo() core.EntryInfo {
 }
 
 func (n *agentNode) statSelf() (core.EntryInfo, syscall.Errno) {
-	p := n.rel()
-	if p == "" {
-		return n.a.rootInfo(), 0
-	}
-	wsID, rel, ok := splitPath(p)
+	rp, ok := n.a.resolveNodePath(n.rel())
 	if !ok {
 		return core.EntryInfo{}, syscall.ENOENT
 	}
-	info, err := n.a.mgr.Stat(wsID, rel, false)
+	switch rp.kind {
+	case kindMountRoot:
+		return n.a.rootInfo(), 0
+	case kindBranchList:
+		if _, err := n.a.mgr.GetWorkspace(rp.wsID); err != nil {
+			return core.EntryInfo{}, errnoOf(err)
+		}
+		return n.a.rootInfo(), 0
+	}
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return core.EntryInfo{}, e
+	}
+	info, err := br.Stat(rp.rel, false)
 	if err != nil {
 		return core.EntryInfo{}, errnoOf(err)
 	}
@@ -242,8 +347,12 @@ func (n *agentNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
 		return nil, syscall.ENOENT
 	}
-	p := n.rel()
-	if p == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok {
+		return nil, syscall.ENOENT
+	}
+	switch rp.kind {
+	case kindMountRoot:
 		// Top-level directories are workspace ids.
 		info, err := n.a.mgr.GetWorkspace(name)
 		if err != nil {
@@ -260,29 +369,46 @@ func (n *agentNode) Lookup(ctx context.Context, name string, out *fuse.EntryOut)
 		fillAttr(&out.Attr, ent)
 		child := &agentNode{a: n.a}
 		return n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: stableIno(name)}), 0
+	case kindBranchList:
+		// Branch directory names are url.PathEscape-encoded branch names.
+		branchName, err := url.PathUnescape(name)
+		if err != nil || !core.ValidBranchName(branchName) {
+			return nil, syscall.ENOENT
+		}
+		if _, err := n.a.mgr.Branch(rp.wsID, branchName); err != nil {
+			return nil, syscall.ENOENT
+		}
+		fillAttr(&out.Attr, n.a.rootInfo())
+		child := &agentNode{a: n.a}
+		childPath := n.a.dirPath(rp) + "/" + url.PathEscape(branchName)
+		return n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: stableIno(childPath)}), 0
 	}
-	wsID, rel, ok := splitPath(p)
-	if !ok {
-		return nil, syscall.ENOENT
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, e
 	}
 	childRel := name
-	if rel != "" {
-		childRel = rel + "/" + name
+	if rp.rel != "" {
+		childRel = rp.rel + "/" + name
 	}
-	info, err := n.a.mgr.Stat(wsID, childRel, false)
+	info, err := br.Stat(childRel, false)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
 	fillAttr(&out.Attr, info)
-	childPath := p + "/" + name
+	childPath := n.a.childPath(rp, name)
 	child := &agentNode{a: n.a}
 	return n.NewInode(ctx, child, fs.StableAttr{Mode: typeBits(info.Type), Ino: stableIno(childPath)}), 0
 }
 
 func (n *agentNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	p := n.rel()
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok {
+		return nil, syscall.ENOENT
+	}
 	entries := make([]fuse.DirEntry, 0)
-	if p == "" {
+	switch rp.kind {
+	case kindMountRoot:
 		for _, ws := range n.a.mgr.ListWorkspaces() {
 			entries = append(entries, fuse.DirEntry{
 				Name: ws.ID,
@@ -291,20 +417,35 @@ func (n *agentNode) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 			})
 		}
 		return fs.NewListDirStream(entries), 0
+	case kindBranchList:
+		list, err := n.a.mgr.ListBranches(rp.wsID)
+		if err != nil {
+			return nil, errnoOf(err)
+		}
+		for _, b := range list {
+			escaped := url.PathEscape(b.Name)
+			entries = append(entries, fuse.DirEntry{
+				Name: escaped,
+				Mode: syscall.S_IFDIR,
+				Ino:  stableIno(n.a.dirPath(rp) + "/" + escaped),
+			})
+		}
+		return fs.NewListDirStream(entries), 0
 	}
-	wsID, rel, ok := splitPath(p)
-	if !ok {
-		return nil, syscall.ENOENT
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, e
 	}
-	list, err := n.a.mgr.List(wsID, rel)
+	list, err := br.List(rp.rel)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
-	for _, e := range list {
+	dirPath := n.a.dirPath(rp)
+	for _, ent := range list {
 		entries = append(entries, fuse.DirEntry{
-			Name: e.Name,
-			Mode: typeBits(e.Type),
-			Ino:  stableIno(p + "/" + e.Name),
+			Name: ent.Name,
+			Mode: typeBits(ent.Type),
+			Ino:  stableIno(dirPath + "/" + ent.Name),
 		})
 	}
 	return fs.NewListDirStream(entries), 0
@@ -325,13 +466,13 @@ func (n *agentNode) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.Attr
 }
 
 func (n *agentNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
-	p := n.rel()
-	if p == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree || rp.rel == "" {
 		return syscall.EPERM
 	}
-	wsID, rel, ok := splitPath(p)
-	if !ok || rel == "" {
-		return syscall.EPERM
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return e
 	}
 	opts := core.SetAttrOptions{}
 	if mode, ok := in.GetMode(); ok {
@@ -343,7 +484,7 @@ func (n *agentNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAt
 			return syscall.EFBIG
 		}
 		if h, ok := f.(*fileHandle); ok && h != nil && h.writable && !h.appendMode {
-			if err := n.a.mgr.CheckWriteAccess(wsID, rel); err != nil {
+			if err := br.CheckWriteAccess(rp.rel); err != nil {
 				return errnoOf(err)
 			}
 			if e := h.truncate(int64(size)); e != 0 {
@@ -359,11 +500,11 @@ func (n *agentNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAt
 		opts.Mtime = &sec
 	}
 	if opts.Mode != nil || opts.Size != nil || opts.Mtime != nil {
-		if err := n.a.mgr.SetAttr(wsID, rel, opts); err != nil {
+		if err := br.SetAttr(rp.rel, opts); err != nil {
 			return errnoOf(err)
 		}
 	}
-	info, err := n.a.mgr.Stat(wsID, rel, false)
+	info, err := br.Stat(rp.rel, false)
 	if err != nil {
 		return errnoOf(err)
 	}
@@ -384,11 +525,11 @@ func isWritableFlags(flags uint32) bool {
 // newWritableHandle loads the current content into the handle buffer. O_TRUNC
 // truncates immediately (visible cross-face) and O_APPEND accumulates data to
 // be atomically appended on Flush.
-func (a *agentFS) newWritableHandle(wsID, rel string, flags uint32, node *agentNode) (*fileHandle, syscall.Errno) {
-	if err := a.mgr.CheckWriteAccess(wsID, rel); err != nil {
+func (a *agentFS) newWritableHandle(br *core.Branch, rel string, flags uint32, node *agentNode) (*fileHandle, syscall.Errno) {
+	if err := br.CheckWriteAccess(rel); err != nil {
 		return nil, errnoOf(err)
 	}
-	data, _, err := a.mgr.Read(wsID, rel)
+	data, _, err := br.Read(rel)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
@@ -399,7 +540,7 @@ func (a *agentFS) newWritableHandle(wsID, rel string, flags uint32, node *agentN
 		appendMode: flags&syscall.O_APPEND != 0,
 	}
 	if flags&syscall.O_TRUNC != 0 {
-		if err := a.mgr.Truncate(wsID, rel, 0); err != nil {
+		if err := br.Truncate(rel, 0); err != nil {
 			return nil, errnoOf(err)
 		}
 		data = nil
@@ -412,23 +553,23 @@ func (a *agentFS) newWritableHandle(wsID, rel string, flags uint32, node *agentN
 }
 
 func (n *agentNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	p := n.rel()
-	if p == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree || rp.rel == "" {
 		return nil, 0, syscall.EISDIR
 	}
-	wsID, rel, ok := splitPath(p)
-	if !ok || rel == "" {
-		return nil, 0, syscall.EISDIR
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, 0, e
 	}
 	if isWritableFlags(flags) {
-		h, errno := n.a.newWritableHandle(wsID, rel, flags, n)
+		h, errno := n.a.newWritableHandle(br, rp.rel, flags, n)
 		if errno != 0 {
 			return nil, 0, errno
 		}
 		return h, fuse.FOPEN_DIRECT_IO, 0
 	}
 	// Read-only open: verify the path is a regular file now.
-	if _, _, err := n.a.mgr.Read(wsID, rel); err != nil {
+	if _, _, err := br.Read(rp.rel); err != nil {
 		return nil, 0, errnoOf(err)
 	}
 	h := &fileHandle{a: n.a, node: n}
@@ -436,34 +577,34 @@ func (n *agentNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 }
 
 func (n *agentNode) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
-	parentPath := n.rel()
-	if parentPath == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree {
 		return nil, nil, 0, syscall.EPERM
 	}
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
 		return nil, nil, 0, syscall.EINVAL
 	}
-	wsID, parentRel, ok := splitPath(parentPath)
-	if !ok {
-		return nil, nil, 0, syscall.ENOENT
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, nil, 0, e
 	}
 	childRel := name
-	if parentRel != "" {
-		childRel = parentRel + "/" + name
+	if rp.rel != "" {
+		childRel = rp.rel + "/" + name
 	}
-	if err := n.a.mgr.CheckWriteAccess(wsID, childRel); err != nil {
+	if err := br.CheckWriteAccess(childRel); err != nil {
 		return nil, nil, 0, errnoOf(err)
 	}
-	childPath := parentPath + "/" + name
+	childPath := n.a.childPath(rp, name)
 
 	// Existing target: O_EXCL -> EEXIST, otherwise open it (and maybe truncate).
-	if _, err := n.a.mgr.Stat(wsID, childRel, false); err == nil {
+	if _, err := br.Stat(childRel, false); err == nil {
 		if flags&syscall.O_EXCL != 0 {
 			return nil, nil, 0, syscall.EEXIST
 		}
 		child := &agentNode{a: n.a}
 		inode := n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFREG, Ino: stableIno(childPath)})
-		info, serr := n.a.mgr.Stat(wsID, childRel, false)
+		info, serr := br.Stat(childRel, false)
 		if serr != nil {
 			return nil, nil, 0, errnoOf(serr)
 		}
@@ -471,7 +612,7 @@ func (n *agentNode) Create(ctx context.Context, name string, flags uint32, mode 
 		if !isWritableFlags(flags) {
 			return inode, &fileHandle{a: n.a, node: child}, fuse.FOPEN_DIRECT_IO, 0
 		}
-		h, e := n.a.newWritableHandle(wsID, childRel, flags, child)
+		h, e := n.a.newWritableHandle(br, childRel, flags, child)
 		if e != 0 {
 			return nil, nil, 0, e
 		}
@@ -482,10 +623,10 @@ func (n *agentNode) Create(ctx context.Context, name string, flags uint32, mode 
 	if mode == 0 {
 		perm = 0o644
 	}
-	if _, err := n.a.mgr.Write(wsID, childRel, []byte{}, core.WriteOptions{Mode: &perm, IfNoneMatch: "*"}); err != nil {
+	if _, err := br.Write(childRel, []byte{}, core.WriteOptions{Mode: &perm, IfNoneMatch: "*"}); err != nil {
 		return nil, nil, 0, errnoOf(err)
 	}
-	info, err := n.a.mgr.Stat(wsID, childRel, false)
+	info, err := br.Stat(childRel, false)
 	if err != nil {
 		return nil, nil, 0, errnoOf(err)
 	}
@@ -505,29 +646,29 @@ func (n *agentNode) Create(ctx context.Context, name string, flags uint32, mode 
 }
 
 func (n *agentNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	parentPath := n.rel()
-	if parentPath == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree {
 		return nil, syscall.EPERM
 	}
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
 		return nil, syscall.EINVAL
 	}
-	wsID, parentRel, ok := splitPath(parentPath)
-	if !ok {
-		return nil, syscall.ENOENT
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, e
 	}
 	childRel := name
-	if parentRel != "" {
-		childRel = parentRel + "/" + name
+	if rp.rel != "" {
+		childRel = rp.rel + "/" + name
 	}
-	if err := n.a.mgr.Mkdir(wsID, childRel, mode&0o777); err != nil {
+	if err := br.Mkdir(childRel, mode&0o777); err != nil {
 		return nil, errnoOf(err)
 	}
-	info, err := n.a.mgr.Stat(wsID, childRel, false)
+	info, err := br.Stat(childRel, false)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
-	childPath := parentPath + "/" + name
+	childPath := n.a.childPath(rp, name)
 	child := &agentNode{a: n.a}
 	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFDIR, Ino: stableIno(childPath)})
 	fillAttr(&out.Attr, info)
@@ -535,19 +676,19 @@ func (n *agentNode) Mkdir(ctx context.Context, name string, mode uint32, out *fu
 }
 
 func (n *agentNode) removeChild(name string, wantDir bool) syscall.Errno {
-	parentPath := n.rel()
-	if parentPath == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree {
 		return syscall.EPERM
 	}
-	wsID, parentRel, ok := splitPath(parentPath)
-	if !ok {
-		return syscall.ENOENT
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return e
 	}
 	childRel := name
-	if parentRel != "" {
-		childRel = parentRel + "/" + name
+	if rp.rel != "" {
+		childRel = rp.rel + "/" + name
 	}
-	info, err := n.a.mgr.Stat(wsID, childRel, false)
+	info, err := br.Stat(childRel, false)
 	if err != nil {
 		return errnoOf(err)
 	}
@@ -557,7 +698,7 @@ func (n *agentNode) removeChild(name string, wantDir bool) syscall.Errno {
 	if !wantDir && info.Type == core.TypeDir {
 		return syscall.EISDIR
 	}
-	if err := n.a.mgr.Delete(wsID, childRel, false); err != nil {
+	if err := br.Delete(childRel, false); err != nil {
 		return errnoOf(err)
 	}
 	return 0
@@ -579,54 +720,59 @@ func (n *agentNode) Rename(ctx context.Context, name string, newParent fs.InodeE
 	if !ok {
 		return syscall.EXDEV
 	}
-	p1 := n.rel()
-	p2 := np.rel()
-	if p1 == "" || p2 == "" {
+	r1, ok1 := n.a.resolveNodePath(n.rel())
+	r2, ok2 := n.a.resolveNodePath(np.rel())
+	if !ok1 || !ok2 {
 		return syscall.EXDEV
 	}
-	ws1, rel1, ok1 := splitPath(p1)
-	ws2, rel2, ok2 := splitPath(p2)
-	if !ok1 || !ok2 || ws1 != ws2 {
+	if r1.kind == kindBranchList || r2.kind == kindBranchList {
+		return syscall.EPERM
+	}
+	if r1.kind == kindMountRoot || r2.kind == kindMountRoot || r1.wsID != r2.wsID || r1.branchName != r2.branchName {
 		return syscall.EXDEV
+	}
+	br, e := n.a.treeBranch(r1)
+	if e != 0 {
+		return e
 	}
 	from := name
-	if rel1 != "" {
-		from = rel1 + "/" + name
+	if r1.rel != "" {
+		from = r1.rel + "/" + name
 	}
 	to := newName
-	if rel2 != "" {
-		to = rel2 + "/" + newName
+	if r2.rel != "" {
+		to = r2.rel + "/" + newName
 	}
-	if err := n.a.mgr.Move(ws1, from, to, true); err != nil {
+	if err := br.Move(from, to, true); err != nil {
 		return errnoOf(err)
 	}
 	return 0
 }
 
 func (n *agentNode) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	parentPath := n.rel()
-	if parentPath == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree {
 		return nil, syscall.EPERM
 	}
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') || strings.ContainsRune(name, 0) {
 		return nil, syscall.EINVAL
 	}
-	wsID, parentRel, ok := splitPath(parentPath)
-	if !ok {
-		return nil, syscall.ENOENT
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, e
 	}
 	childRel := name
-	if parentRel != "" {
-		childRel = parentRel + "/" + name
+	if rp.rel != "" {
+		childRel = rp.rel + "/" + name
 	}
-	if err := n.a.mgr.Symlink(wsID, target, childRel); err != nil {
+	if err := br.Symlink(target, childRel); err != nil {
 		return nil, errnoOf(err)
 	}
-	info, err := n.a.mgr.Stat(wsID, childRel, false)
+	info, err := br.Stat(childRel, false)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
-	childPath := parentPath + "/" + name
+	childPath := n.a.childPath(rp, name)
 	child := &agentNode{a: n.a}
 	inode := n.NewInode(ctx, child, fs.StableAttr{Mode: syscall.S_IFLNK, Ino: stableIno(childPath)})
 	fillAttr(&out.Attr, info)
@@ -634,16 +780,19 @@ func (n *agentNode) Symlink(ctx context.Context, target, name string, out *fuse.
 }
 
 func (n *agentNode) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
-	p := n.rel()
-	wsID, rel, ok := splitPath(p)
-	if !ok || rel == "" {
+	rp, ok := n.a.resolveNodePath(n.rel())
+	if !ok || rp.kind != kindTree || rp.rel == "" {
 		return nil, syscall.EINVAL
+	}
+	br, e := n.a.treeBranch(rp)
+	if e != 0 {
+		return nil, e
 	}
 	// Return a workspace-contained relative target rather than the verbatim
 	// stored target: the kernel resolves symlinks itself, so an absolute or
 	// ".."-escaping target would otherwise leave the workspace. The rewritten
 	// target still points at the same virtual-tree entry.
-	target, err := n.a.mgr.ContainedLinkTarget(wsID, rel)
+	target, err := br.ContainedLinkTarget(rp.rel)
 	if err != nil {
 		return nil, errnoOf(err)
 	}
@@ -671,19 +820,22 @@ var (
 	_ fs.FileReleaser = (*fileHandle)(nil)
 )
 
-func (h *fileHandle) path() (wsID, rel string, errno syscall.Errno) {
+// path resolves the handle's node to the live Branch view and relative path.
+// Re-resolving on every read/flush means a branch deleted while a file is open
+// returns branch_not_found (ENOENT) instead of touching stale data.
+func (h *fileHandle) path() (*core.Branch, string, syscall.Errno) {
 	if h.node == nil {
-		return "", "", syscall.EIO
+		return nil, "", syscall.EIO
 	}
-	p := h.node.rel()
-	if p == "" {
-		return "", "", syscall.EISDIR
+	rp, ok := h.a.resolveNodePath(h.node.rel())
+	if !ok || rp.kind != kindTree || rp.rel == "" {
+		return nil, "", syscall.EISDIR
 	}
-	wsID, rel, ok := splitPath(p)
-	if !ok || rel == "" {
-		return "", "", syscall.ENOENT
+	br, e := h.a.treeBranch(rp)
+	if e != 0 {
+		return nil, "", e
 	}
-	return wsID, rel, 0
+	return br, rp.rel, 0
 }
 
 func (h *fileHandle) dirtySize() (int64, bool) {
@@ -711,11 +863,11 @@ func (h *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Rea
 	}
 	h.mu.Unlock()
 
-	wsID, rel, e := h.path()
+	br, rel, e := h.path()
 	if e != 0 {
 		return nil, e
 	}
-	data, _, err := h.a.mgr.ReadRange(wsID, rel, off, int64(len(dest)))
+	data, _, err := br.ReadRange(rel, off, int64(len(dest)))
 	if err != nil {
 		return nil, errnoOf(err)
 	}
@@ -781,19 +933,19 @@ func (h *fileHandle) flushLocked() syscall.Errno {
 	if !h.dirty {
 		return 0
 	}
-	wsID, rel, e := h.path()
+	br, rel, e := h.path()
 	if e != 0 {
 		return e
 	}
 	if h.appendMode {
-		if _, err := h.a.mgr.Append(wsID, rel, h.buf, nil); err != nil {
+		if _, err := br.Append(rel, h.buf, nil); err != nil {
 			return errnoOf(err)
 		}
 		h.buf = nil
 		h.dirty = false
 		return 0
 	}
-	if _, err := h.a.mgr.Write(wsID, rel, h.buf, core.WriteOptions{}); err != nil {
+	if _, err := br.Write(rel, h.buf, core.WriteOptions{}); err != nil {
 		return errnoOf(err)
 	}
 	h.dirty = false
