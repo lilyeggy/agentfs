@@ -111,6 +111,12 @@ type agentFS struct {
 	mgr       *core.Manager
 	mountedAt int64
 	branches  bool
+
+	// handlesMu guards handles, the registry of live writable non-append file
+	// handles keyed by resolved file identity. It is only ever held to
+	// snapshot/update the map, never while calling into a handle or core.
+	handlesMu sync.Mutex
+	handles   map[string]map[*fileHandle]struct{}
 }
 
 type agentNode struct {
@@ -483,23 +489,30 @@ func (n *agentNode) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAt
 		if size > math.MaxInt64 {
 			return syscall.EFBIG
 		}
-		if h, ok := f.(*fileHandle); ok && h != nil && h.writable && !h.appendMode {
-			if err := br.CheckWriteAccess(rp.rel); err != nil {
-				return errnoOf(err)
-			}
-			if e := h.truncate(int64(size)); e != 0 {
-				return e
-			}
-		} else {
-			s := int64(size)
-			opts.Size = &s
+		if err := br.CheckWriteAccess(rp.rel); err != nil {
+			return errnoOf(err)
+		}
+		sz := int64(size)
+		key := handleKey(rp.wsID, rp.branchName, rp.rel)
+		if sz > maxFuseFileSize && n.a.hasWritableHandle(key, f) {
+			return syscall.EFBIG
+		}
+		// Truncate the store immediately so cross-face readers (HTTP,
+		// Branch.Read) observe the new size without waiting for handle close.
+		if err := br.Truncate(rp.rel, sz); err != nil {
+			return errnoOf(err)
+		}
+		// Drop the stale tail from every live writable handle buffer for this
+		// file so a later Write/Flush cannot restore pre-truncate bytes.
+		if e := n.a.truncateHandles(key, f, sz); e != 0 {
+			return e
 		}
 	}
 	if mt, ok := in.GetMTime(); ok {
 		sec := mt.Unix()
 		opts.Mtime = &sec
 	}
-	if opts.Mode != nil || opts.Size != nil || opts.Mtime != nil {
+	if opts.Mode != nil || opts.Mtime != nil {
 		if err := br.SetAttr(rp.rel, opts); err != nil {
 			return errnoOf(err)
 		}
@@ -522,10 +535,29 @@ func isWritableFlags(flags uint32) bool {
 	return access == syscall.O_WRONLY || access == syscall.O_RDWR
 }
 
+// makeWritableHandle constructs a writable handle, loads data into its buffer
+// (append handles only buffer newly appended data) and registers every
+// non-append handle so a later Setattr(size) can truncate its buffer.
+func (a *agentFS) makeWritableHandle(node *agentNode, wsID, branchName, rel string, flags uint32, data []byte) *fileHandle {
+	h := &fileHandle{
+		a:          a,
+		node:       node,
+		writable:   true,
+		appendMode: flags&syscall.O_APPEND != 0,
+		regKey:     handleKey(wsID, branchName, rel),
+	}
+	if !h.appendMode {
+		h.buf = make([]byte, len(data))
+		copy(h.buf, data)
+	}
+	a.registerWritableHandle(h)
+	return h
+}
+
 // newWritableHandle loads the current content into the handle buffer. O_TRUNC
 // truncates immediately (visible cross-face) and O_APPEND accumulates data to
 // be atomically appended on Flush.
-func (a *agentFS) newWritableHandle(br *core.Branch, rel string, flags uint32, node *agentNode) (*fileHandle, syscall.Errno) {
+func (a *agentFS) newWritableHandle(br *core.Branch, wsID, branchName, rel string, flags uint32, node *agentNode) (*fileHandle, syscall.Errno) {
 	if err := br.CheckWriteAccess(rel); err != nil {
 		return nil, errnoOf(err)
 	}
@@ -533,23 +565,20 @@ func (a *agentFS) newWritableHandle(br *core.Branch, rel string, flags uint32, n
 	if err != nil {
 		return nil, errnoOf(err)
 	}
-	h := &fileHandle{
-		a:          a,
-		node:       node,
-		writable:   true,
-		appendMode: flags&syscall.O_APPEND != 0,
-	}
+	appendMode := flags&syscall.O_APPEND != 0
 	if flags&syscall.O_TRUNC != 0 {
 		if err := br.Truncate(rel, 0); err != nil {
 			return nil, errnoOf(err)
 		}
 		data = nil
+		if !appendMode {
+			// Other live writable handles must not flush pre-truncate bytes.
+			if e := a.truncateHandles(handleKey(wsID, branchName, rel), nil, 0); e != 0 {
+				return nil, e
+			}
+		}
 	}
-	if !h.appendMode {
-		h.buf = make([]byte, len(data))
-		copy(h.buf, data)
-	}
-	return h, 0
+	return a.makeWritableHandle(node, wsID, branchName, rel, flags, data), 0
 }
 
 func (n *agentNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -562,7 +591,7 @@ func (n *agentNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 		return nil, 0, e
 	}
 	if isWritableFlags(flags) {
-		h, errno := n.a.newWritableHandle(br, rp.rel, flags, n)
+		h, errno := n.a.newWritableHandle(br, rp.wsID, rp.branchName, rp.rel, flags, n)
 		if errno != 0 {
 			return nil, 0, errno
 		}
@@ -612,7 +641,7 @@ func (n *agentNode) Create(ctx context.Context, name string, flags uint32, mode 
 		if !isWritableFlags(flags) {
 			return inode, &fileHandle{a: n.a, node: child}, fuse.FOPEN_DIRECT_IO, 0
 		}
-		h, e := n.a.newWritableHandle(br, childRel, flags, child)
+		h, e := n.a.newWritableHandle(br, rp.wsID, rp.branchName, childRel, flags, child)
 		if e != 0 {
 			return nil, nil, 0, e
 		}
@@ -636,12 +665,7 @@ func (n *agentNode) Create(ctx context.Context, name string, flags uint32, mode 
 	if !isWritableFlags(flags) {
 		return inode, &fileHandle{a: n.a, node: child}, fuse.FOPEN_DIRECT_IO, 0
 	}
-	h := &fileHandle{
-		a:          n.a,
-		node:       child,
-		writable:   true,
-		appendMode: flags&syscall.O_APPEND != 0,
-	}
+	h := n.a.makeWritableHandle(child, rp.wsID, rp.branchName, childRel, flags, nil)
 	return inode, h, fuse.FOPEN_DIRECT_IO, 0
 }
 
@@ -808,8 +832,95 @@ type fileHandle struct {
 	mu         sync.Mutex
 	writable   bool
 	appendMode bool
+	regKey     string
+	released   bool
 	buf        []byte
 	dirty      bool
+}
+
+// handleKey returns the registry key for an open file handle. It is computed
+// from the resolved identity at handle creation time and stored on the handle,
+// so renames (which change node paths) cannot orphan a registration.
+func handleKey(wsID, branchName, rel string) string {
+	return wsID + "\x00" + branchName + "\x00" + rel
+}
+
+// registerWritableHandle records a writable non-append handle so Setattr(size)
+// can truncate its in-memory buffer. Append handles are excluded: they buffer
+// only newly appended bytes and flush via br.Append.
+func (a *agentFS) registerWritableHandle(h *fileHandle) {
+	if a == nil || h == nil || !h.writable || h.appendMode || h.regKey == "" {
+		return
+	}
+	a.handlesMu.Lock()
+	if a.handles == nil {
+		a.handles = make(map[string]map[*fileHandle]struct{})
+	}
+	set := a.handles[h.regKey]
+	if set == nil {
+		set = make(map[*fileHandle]struct{})
+		a.handles[h.regKey] = set
+	}
+	set[h] = struct{}{}
+	a.handlesMu.Unlock()
+}
+
+func (a *agentFS) unregisterWritableHandle(h *fileHandle) {
+	if a == nil || h == nil || !h.writable || h.appendMode || h.regKey == "" {
+		return
+	}
+	a.handlesMu.Lock()
+	if set := a.handles[h.regKey]; set != nil {
+		delete(set, h)
+		if len(set) == 0 {
+			delete(a.handles, h.regKey)
+		}
+	}
+	a.handlesMu.Unlock()
+}
+
+func (a *agentFS) hasWritableHandle(key string, f fs.FileHandle) bool {
+	if h, ok := f.(*fileHandle); ok && h != nil && h.writable && !h.appendMode {
+		return true
+	}
+	a.handlesMu.Lock()
+	defer a.handlesMu.Unlock()
+	return len(a.handles[key]) > 0
+}
+
+// truncateHandles snapshots the registered writable non-append handles for key
+// (plus f when it is such a handle and not already in the snapshot), releases
+// the registry lock, and truncates each handle buffer. Callers must not hold a
+// handle mutex: the lock order is registry snapshot first, then h.mu.
+func (a *agentFS) truncateHandles(key string, f fs.FileHandle, size int64) syscall.Errno {
+	if a == nil {
+		return 0
+	}
+	a.handlesMu.Lock()
+	hs := make([]*fileHandle, 0, len(a.handles[key]))
+	for h := range a.handles[key] {
+		hs = append(hs, h)
+	}
+	a.handlesMu.Unlock()
+	if h, ok := f.(*fileHandle); ok && h != nil && h.writable && !h.appendMode {
+		found := false
+		for _, x := range hs {
+			if x == h {
+				found = true
+				break
+			}
+		}
+		if !found {
+			hs = append(hs, h)
+		}
+	}
+	var first syscall.Errno
+	for _, h := range hs {
+		if e := h.truncate(size); e != 0 && first == 0 {
+			first = e
+		}
+	}
+	return first
 }
 
 var (
@@ -922,7 +1033,9 @@ func (h *fileHandle) truncate(size int64) syscall.Errno {
 		copy(grow, h.buf)
 		h.buf = grow
 	}
-	h.dirty = true
+	// Preserve h.dirty: the store was already truncated by the caller, so a
+	// clean handle must not become dirty and later flush stale bytes over
+	// writes made through another handle.
 	return 0
 }
 
@@ -965,6 +1078,19 @@ func (h *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 }
 
 func (h *fileHandle) Release(ctx context.Context) syscall.Errno {
+	h.mu.Lock()
+	if h.released {
+		h.mu.Unlock()
+		return 0
+	}
+	h.released = true
+	h.mu.Unlock()
+	// Unregister without holding h.mu: Setattr snapshots the registry under
+	// handlesMu and then calls h.truncate (which takes h.mu), so acquiring
+	// handlesMu while holding h.mu would invert the lock order.
+	if h.a != nil {
+		h.a.unregisterWritableHandle(h)
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.flushLocked()
